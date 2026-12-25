@@ -157,13 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
     # connect
     p_conn = sub.add_parser(
         "connect",
-        help="一站式引导向导：输账号 → 选实例 → 选/建公私钥 → 远端填公钥 → 加入 ~/.ssh/config",
+        help="一站式引导向导（支持多选实例）：输账号 → 选实例 → 选/建公私钥 → 远端填公钥 → 加入 ~/.ssh/config",
     )
-    p_conn.add_argument("target", nargs="?", default=None, help="可选：直接指定实例名或 InstanceId")
+    p_conn.add_argument(
+        "targets",
+        nargs="*",
+        help="可选：直接指定一个或多个实例名 / InstanceId（留空进入自由多选菜单）",
+    )
     p_conn.add_argument("--reauth", action="store_true", help="强制重新输入阿里云账号凭据")
     p_conn.add_argument("--all", action="store_true", help="列出工作空间内全部可见实例（含他人创建）")
     p_conn.add_argument("-i", "--identity", default=None, help="指定已有本地 SSH 私钥路径")
-    p_conn.add_argument("--alias", default=None, help="指定写入 ~/.ssh/config 的 Host 别名")
+    p_conn.add_argument("--alias", default=None, help="指定写入 ~/.ssh/config 的 Host 别名（仅单选时生效）")
     p_conn.add_argument(
         "--no-ssh",
         action="store_true",
@@ -700,10 +704,17 @@ def cmd_connect(args: argparse.Namespace) -> int:
     client = DswApiClient(profile)
     uid = client.get_caller_identity().user_id
 
-    if args.target:
-        _, info = client.resolve_instance(args.target, owner_uid=uid, allow_shared=args.all)
+    selected_infos: list[dict[str, Any]] = []
+    if args.targets:
+        seen_ids: set[str] = set()
+        for target in args.targets:
+            _, info = client.resolve_instance(target, owner_uid=uid, allow_shared=args.all)
+            iid = str(info["InstanceId"])
+            if iid not in seen_ids:
+                seen_ids.add(iid)
+                selected_infos.append(info)
     else:
-        ui.heading("选择目标 PAI-DSW 实例")
+        ui.heading("选择目标 PAI-DSW 实例（支持自由多选）")
         rows, _ = client.list_instances(all_visible=args.all, owner_uid=uid)
         if not rows:
             raise FatalApiError(
@@ -716,56 +727,25 @@ def cmd_connect(args: argparse.Namespace) -> int:
             f"{str(r.get('InstanceId') or '')}"
             for r in rows
         ]
-        default_idx = next(
-            (i for i, r in enumerate(rows) if r.get("Status") == "Running"),
-            0,
+        running_indices = [i for i, r in enumerate(rows) if r.get("Status") == "Running"]
+        default_indices = running_indices or [0]
+        chosen_indices = ui.prompt_multi_choice(
+            "请选择要配置的实例", labels, default_indices=default_indices
         )
-        idx, _ = ui.prompt_choice("请选择目标实例", labels, default_index=default_idx)
-        chosen_id = str(rows[idx]["InstanceId"])
-        info = client.get_instance_verified(chosen_id, uid, enforce_owner=not args.all)
-
-    iid = str(info["InstanceId"])
-    name = str(info.get("InstanceName") or iid)
-    status = str(info.get("Status") or "")
-
-    if status != "Running":
-        ui.warn(f"实例 {name}（{iid}）当前状态为 {status}，尚未 Running。")
-        if status in STOPPED_STATES:
-            action_idx, _ = ui.prompt_choice(
-                "希望如何处理该实例？",
-                [
-                    "开启后台持续自动排队，直到 Running（GPU 紧张时推荐）",
-                    "立即发起单次启动（StartInstance）",
-                    "先继续配置 SSH 密钥与 ~/.ssh/config（跳过实时连通测试）",
-                ],
-                default_index=0,
+        for idx in chosen_indices:
+            chosen_id = str(rows[idx]["InstanceId"])
+            selected_infos.append(
+                client.get_instance_verified(chosen_id, uid, enforce_owner=not args.all)
             )
-            if action_idx == 0:
-                existing_q = read_queue_state(iid)
-                if existing_q and existing_q.get("alive"):
-                    ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
-                else:
-                    pid = spawn_background_worker(
-                        profile_name=profile.name,
-                        instance_id=iid,
-                        owner_uid=uid,
-                        name=name,
-                        interval_secs=60,
-                        max_hours=0.0,
-                        enable_webhook=False,
-                        webhook_url=None,
-                        on_ready=None,
-                    )
-                    ui.ok(f"已开启后台自动排队：{name}（pid={pid}）")
-                ui.info(f"查看实时日志：dswpilot q logs {name} -f")
-                if not ui.prompt_confirm("是否顺便提前配好 SSH 密钥与 ~/.ssh/config？", default=True):
-                    return 0
-            elif action_idx == 1:
-                client.start_instance(iid)
-                ui.ok("StartInstance 启动请求已受理。")
-                if not ui.prompt_confirm("是否顺便提前配好 SSH 密钥与 ~/.ssh/config？", default=True):
-                    return 0
 
+    multi = len(selected_infos) > 1
+    if multi:
+        names_preview = "、".join(str(i.get("InstanceName") or i["InstanceId"]) for i in selected_infos)
+        ui.info(f"已选择 {len(selected_infos)} 台实例：{names_preview}（将共用所选 SSH 密钥逐台完成配置）")
+        if args.alias:
+            ui.warn("多选模式下已忽略 `--alias`，将为每台实例分别建议并确认别名。")
+
+    # Select or generate the SSH keypair once and reuse across all selected instances.
     keypair = _select_or_create_keypair_interactive(profile, explicit_identity=args.identity)
 
     updated_profile = ProfileConfig(
@@ -782,83 +762,193 @@ def cmd_connect(args: argparse.Namespace) -> int:
     )
     save_profile(updated_profile, set_current=False)
 
-    verified = False
-    if status == "Running":
-        verified = _provision_remote_key_interactive(
-            client=client,
-            profile=updated_profile,
-            instance_info=info,
-            proxyclient_bin=proxyclient_bin,
-            cred_path=cred_path,
-            keypair=keypair,
+    # Batch-offer SSH config integration smoothly; for single instance ask directly as before.
+    add_all_to_ssh_config: bool | None = None
+    if multi:
+        add_all_to_ssh_config = ui.prompt_confirm(
+            f"是否将这 {len(selected_infos)} 台实例全部添加到 {ssh_config_file()}？",
+            default=True,
         )
-    else:
-        ui.info("实例尚未处于 Running 状态，已跳过实时免密校验。")
-        cmd = build_webterminal_paste_command(keypair.public_key_line)
-        print(f"\n  待 {name} 进入 Running 后，如尚未写入公钥，可在 WebTerminal 执行：\n    {cmd}\n")
 
-    ui.heading("写入 ~/.ssh/config（可选）")
-    chosen_alias: str | None = None
-    if ui.prompt_confirm(f"是否将 {name}（{iid}）添加到 {ssh_config_file()}？", default=True):
-        default_alias = args.alias or suggest_alias(name, iid)
-        while True:
-            raw_alias = ui.prompt_text(
-                "请输入 SSH 别名（建议全小写，避免区分大小写踩坑）", default=default_alias
-            )
-            try:
-                candidate = validate_alias(raw_alias)
-            except DswPilotError as exc:
-                ui.warn(str(exc))
-                continue
-            if has_unmanaged_host(candidate):
-                ui.warn(
-                    f"{ssh_config_file()} 中已存在非托管的 `Host {candidate}`。"
-                    "OpenSSH 按首次匹配生效，末尾追加同名别名会被前面的配置遮蔽。"
+    results: list[dict[str, Any]] = []
+    for pos, info in enumerate(selected_infos, start=1):
+        iid = str(info["InstanceId"])
+        name = str(info.get("InstanceName") or iid)
+        status = str(info.get("Status") or "")
+
+        if multi:
+            ui.heading(f"[{pos}/{len(selected_infos)}] 配置实例：{name}（{status} · {iid}）")
+
+        if status != "Running":
+            ui.warn(f"实例 {name}（{iid}）当前状态为 {status}，尚未 Running。")
+            if status in STOPPED_STATES:
+                action_idx, _ = ui.prompt_choice(
+                    f"如何处理未运行的实例 {name}？",
+                    [
+                        "开启后台持续自动排队，直到 Running（GPU 紧张时推荐）",
+                        "立即发起单次启动（StartInstance）",
+                        "跳过启动，仅继续配置 ~/.ssh/config",
+                    ],
+                    default_index=0,
                 )
-                if not ui.prompt_confirm(
-                    f"仍要使用别名 {candidate!r} 吗？（选 n 可另起别名）",
-                    default=False,
-                ):
-                    default_alias = f"{candidate}-dsw"
+                if action_idx == 0:
+                    existing_q = read_queue_state(iid)
+                    if existing_q and existing_q.get("alive"):
+                        ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
+                    else:
+                        pid = spawn_background_worker(
+                            profile_name=updated_profile.name,
+                            instance_id=iid,
+                            owner_uid=uid,
+                            name=name,
+                            interval_secs=60,
+                            max_hours=0.0,
+                            enable_webhook=False,
+                            webhook_url=None,
+                            on_ready=None,
+                        )
+                        ui.ok(f"已开启后台自动排队：{name}（pid={pid}）")
+                    ui.info(f"查看实时日志：dswpilot q logs {name} -f")
+                elif action_idx == 1:
+                    client.start_instance(iid)
+                    ui.ok(f"{name} 的 StartInstance 启动请求已受理。")
+
+        verified = False
+        if status == "Running":
+            verified = _provision_remote_key_interactive(
+                client=client,
+                profile=updated_profile,
+                instance_info=info,
+                proxyclient_bin=proxyclient_bin,
+                cred_path=cred_path,
+                keypair=keypair,
+            )
+        else:
+            ui.info(f"{name} 尚未 Running，已跳过实时免密校验。")
+            cmd = build_webterminal_paste_command(keypair.public_key_line)
+            print(f"\n  待 {name} 进入 Running 后，如尚未写入公钥，可在 WebTerminal 执行：\n    {cmd}\n")
+
+        chosen_alias: str | None = None
+        should_add_ssh = (
+            add_all_to_ssh_config
+            if add_all_to_ssh_config is not None
+            else ui.prompt_confirm(
+                f"是否将 {name}（{iid}）添加到 {ssh_config_file()}？", default=True
+            )
+        )
+        if not multi:
+            ui.heading("写入 ~/.ssh/config（可选）")
+        if should_add_ssh:
+            default_alias = (args.alias if not multi and args.alias else None) or suggest_alias(
+                name, iid
+            )
+            while True:
+                raw_alias = ui.prompt_text(
+                    f"请输入 {name} 的 SSH 别名（建议全小写）", default=default_alias
+                )
+                try:
+                    candidate = validate_alias(raw_alias)
+                except DswPilotError as exc:
+                    ui.warn(str(exc))
                     continue
-            chosen_alias = candidate
-            break
+                if has_unmanaged_host(candidate):
+                    ui.warn(
+                        f"{ssh_config_file()} 中已存在非托管的 `Host {candidate}`。"
+                        "OpenSSH 按首次匹配生效，末尾追加同名别名会被前面的配置遮蔽。"
+                    )
+                    if not ui.prompt_confirm(
+                        f"仍要使用别名 {candidate!r} 吗？（选 n 可另起别名）",
+                        default=False,
+                    ):
+                        default_alias = f"{candidate}-dsw"
+                        continue
+                chosen_alias = candidate
+                break
 
-        action, backup = upsert_ssh_host(
-            SshHostEntry(
-                alias=chosen_alias,
-                instance_id=iid,
-                region=updated_profile.region,
-                proxyclient_bin=proxyclient_bin,
-                cred_path=cred_path,
-                identity_file=keypair.private_key,
+            action, backup = upsert_ssh_host(
+                SshHostEntry(
+                    alias=chosen_alias,
+                    instance_id=iid,
+                    region=updated_profile.region,
+                    proxyclient_bin=proxyclient_bin,
+                    cred_path=cred_path,
+                    identity_file=keypair.private_key,
+                )
             )
-        )
-        verb = "新增" if action == "created" else "更新"
-        ui.ok(f"已在 {ssh_config_file()} 中{verb} `Host {chosen_alias}`（权限 0600）")
-        if backup:
-            ui.info(f"原配置已自动备份至 {backup}")
-        print(f"\n  以后随时可直接连接：\n    ssh {chosen_alias}\n")
+            verb = "新增" if action == "created" else "更新"
+            ui.ok(f"已在 {ssh_config_file()} 中{verb} `Host {chosen_alias}`（权限 0600）")
+            if backup and pos == 1:
+                ui.info(f"原配置已自动备份至 {backup}")
+            if not multi:
+                print(f"\n  以后随时可直接连接：\n    ssh {chosen_alias}\n")
 
-    if (
-        status == "Running"
-        and not args.no_ssh
-        and ui.prompt_confirm(f"是否现在直接打开 {name} 的 SSH 终端？", default=verified)
-    ):
-        argv = (
-            ["ssh", chosen_alias]
-            if chosen_alias
-            else build_ssh_argv(
-                proxyclient_bin=proxyclient_bin,
-                region=updated_profile.region,
-                instance_id=iid,
-                cred_path=cred_path,
-                identity_file=keypair.private_key,
-            )
+        results.append(
+            {
+                "name": name,
+                "iid": iid,
+                "status": status,
+                "verified": verified,
+                "alias": chosen_alias,
+            }
         )
-        _exec_binary("ssh", argv)
+
+    if multi:
+        ui.heading("配置完成汇总")
+        summary_rows = [
+            [
+                str(r["name"]),
+                str(r["status"]),
+                f"ssh {r['alias']}" if r["alias"] else "(未写入 ~/.ssh/config)",
+                "免密已验证" if r["verified"] else ("未验证" if r["status"] == "Running" else "待运行"),
+            ]
+            for r in results
+        ]
+        print(ui.render_table(["实例名", "状态", "连接命令", "免密状态"], summary_rows))
+        print()
+
+    running_results = [r for r in results if r["status"] == "Running"]
+    if running_results and not args.no_ssh:
+        if len(running_results) == 1:
+            target_r = running_results[0]
+            if ui.prompt_confirm(
+                f"是否现在直接打开 {target_r['name']} 的 SSH 终端？",
+                default=bool(target_r["verified"]),
+            ):
+                _launch_ssh_result(target_r, updated_profile, proxyclient_bin, cred_path, keypair)
+        else:
+            if ui.prompt_confirm("是否现在直接打开其中一台 Running 实例的 SSH 终端？", default=False):
+                opts = [
+                    f"{r['name']}  ({'ssh ' + r['alias'] if r['alias'] else r['iid']})"
+                    for r in running_results
+                ]
+                pick, _ = ui.prompt_choice("选择要立即登录的实例", opts, default_index=0)
+                _launch_ssh_result(
+                    running_results[pick], updated_profile, proxyclient_bin, cred_path, keypair
+                )
 
     return 0
+
+
+def _launch_ssh_result(
+    result: dict[str, Any],
+    profile: ProfileConfig,
+    proxyclient_bin: Path,
+    cred_path: Path,
+    keypair: KeyPairInfo,
+) -> None:
+    alias = result.get("alias")
+    argv = (
+        ["ssh", str(alias)]
+        if alias
+        else build_ssh_argv(
+            proxyclient_bin=proxyclient_bin,
+            region=profile.region,
+            instance_id=str(result["iid"]),
+            cred_path=cred_path,
+            identity_file=keypair.private_key,
+        )
+    )
+    _exec_binary("ssh", argv)
 
 
 def cmd_ls(args: argparse.Namespace) -> int:

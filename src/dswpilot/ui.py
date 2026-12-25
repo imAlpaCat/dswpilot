@@ -150,6 +150,74 @@ def prompt_choice(
         print(f"  请输入 1 到 {max_num} 之间的数字。")
 
 
+def parse_multi_selection(raw: str, total: int, default_indices: Sequence[int]) -> list[int]:
+    """Parse flexible multi-choice input (`1`, `1,3`, `1 2`, `1-3`, `all`) into 0-based indices."""
+    text = raw.strip().lower()
+    if not text:
+        return [i for i in default_indices if 0 <= i < total]
+    if text in ("all", "a", "*"):
+        return list(range(total))
+
+    tokens = [tok for tok in text.replace("，", ",").replace(",", " ").split() if tok]
+    if not tokens:
+        raise ValueError("未输入有效编号。")
+
+    selected: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        if "-" in tok:
+            parts = tok.split("-")
+            if len(parts) != 2 or not parts[0].isdecimal() or not parts[1].isdecimal():
+                raise ValueError(f"无法识别的范围 {tok!r}，示例：1-3")
+            start, end = int(parts[0]), int(parts[1])
+            if start < 1 or end > total or start > end:
+                raise ValueError(f"范围 {tok!r} 超出可选区间 1-{total}")
+            for num in range(start, end + 1):
+                idx = num - 1
+                if idx not in seen:
+                    seen.add(idx)
+                    selected.append(idx)
+        elif tok.isdecimal():
+            num = int(tok)
+            if not (1 <= num <= total):
+                raise ValueError(f"编号 {num} 超出可选区间 1-{total}")
+            idx = num - 1
+            if idx not in seen:
+                seen.add(idx)
+                selected.append(idx)
+        else:
+            raise ValueError(f"无法识别的输入 {tok!r}，请输入编号（如 1,2 或 1-3 或 all）")
+
+    if not selected:
+        raise ValueError("至少需要选择一项。")
+    return selected
+
+
+def prompt_multi_choice(
+    label: str,
+    items: Sequence[str],
+    *,
+    default_indices: Sequence[int] = (0,),
+) -> list[int]:
+    """Display a numbered menu supporting single or multiple selections (`1,2`, `1-3`, `all`)."""
+    valid_defaults = [i for i in default_indices if 0 <= i < len(items)] or ([0] if items else [])
+    default_set = set(valid_defaults)
+    for idx, text in enumerate(items, start=1):
+        marker = cyan("*") if (idx - 1) in default_set else " "
+        print(f"  {marker} [{idx}] {text}")
+
+    default_hint = ",".join(str(i + 1) for i in valid_defaults)
+    prompt_str = f"{label}（支持多选，如 1,2 / 1-3 / all，默认 {default_hint}）: "
+    while True:
+        raw = input(prompt_str)
+        try:
+            chosen = parse_multi_selection(raw, len(items), valid_defaults)
+        except ValueError as exc:
+            print(f"  {exc}")
+            continue
+        return chosen
+
+
 def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     widths = [len(h) for h in headers]
     for row in rows:

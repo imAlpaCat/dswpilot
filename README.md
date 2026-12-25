@@ -83,7 +83,7 @@ dswpilot connect
 
 1. **输入阿里云账号（AK / SK）**：终端会给出获取入口（`https://ram.console.aliyun.com/manage/ak`），隐藏输入后自动校验身份、选择地域并拉取你的 PAI 工作空间；
 2. **自动获取/安装 `proxyclient`**：如本机尚未安装，自动按系统架构匹配[阿里云官方文档](https://help.aliyun.com/zh/pai/connect-to-a-dsw-instance-over-ssh)中的官方下载直链，你只需按回车确认即可自动下载、校验并安装；
-3. **选择目标 GPU 实例**：编号选择运行中或已停止的实例（已停止时可直接选择开启后台自动排队）；
+3. **自由单选 / 多选 GPU 实例**：支持按编号单选或多选（如 `1,2`、`1-3`、`all`，默认选中所有运行中实例），一次性配好多台 4090；已停止的实例可直接一键开启后台自动排队；
 4. **选择/新建公私钥 & 远端填写公钥**：列出 `~/.ssh/*.pub` 供选择或一键新建 `ed25519` 密钥对；如远端尚未接受该公钥，支持通过已有 SSH 热写、OpenAPI 更新或 WebTerminal 单行命令粘贴并立即自动验收；
 5. **写入 `~/.ssh/config` 并直连**：询问是否加入 `~/.ssh/config`（例如别名 `gpu4090-a`），完成后随时直接：
    ```bash
@@ -97,7 +97,7 @@ dswpilot connect
 
 ```bash
 # 交互式配置与环境体检
-dswpilot connect [实例名或ID]          # 一站式引导：账号 → 实例 → 公私钥 → 远端公钥 → ~/.ssh/config
+dswpilot connect [实例1 实例2 ...]     # 一站式引导（支持自由多选）：账号 → 实例 → 公私钥 → 远端公钥 → ~/.ssh/config
 dswpilot init                          # 单独配置或更新账号/地域/工作空间
 dswpilot doctor                        # 体检 Python、SSH、proxyclient、凭据权限与网络直连
 

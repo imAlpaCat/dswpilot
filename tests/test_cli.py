@@ -138,6 +138,107 @@ def test_ssh_cli_parses_trailing_options() -> None:
     assert args.remote_cmd == ["nvidia-smi", "-L"]
 
 
+def test_parse_multi_selection_variants() -> None:
+    from dswpilot.ui import parse_multi_selection
+
+    assert parse_multi_selection("", 4, [0, 2]) == [0, 2]
+    assert parse_multi_selection("all", 3, [0]) == [0, 1, 2]
+    assert parse_multi_selection("1,3", 4, [0]) == [0, 2]
+    assert parse_multi_selection("2 4", 4, [0]) == [1, 3]
+    assert parse_multi_selection("1-3,2", 4, [0]) == [0, 1, 2]
+    assert parse_multi_selection("1，3", 4, [0]) == [0, 2]
+
+    with pytest.raises(ValueError):
+        parse_multi_selection("5", 3, [0])
+    with pytest.raises(ValueError):
+        parse_multi_selection("3-1", 3, [0])
+    with pytest.raises(ValueError):
+        parse_multi_selection("abc", 3, [0])
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+def test_connect_wizard_multi_select_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("DSWPILOT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("DSWPILOT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("DSWPILOT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DSWPILOT_SSH_DIR", str(tmp_path / "ssh"))
+
+    fake_pc = tmp_path / "fake_proxyclient"
+    fake_pc.write_text("#!/bin/sh\necho 'proxyclient version 1.1.1'\n", encoding="utf-8")
+    fake_pc.chmod(0o755)
+    monkeypatch.setenv("DSWPILOT_PROXYCLIENT", str(fake_pc))
+
+    config.save_profile(
+        config.ProfileConfig(
+            name="default",
+            region="cn-beijing",
+            access_key_id="LTAI5tMultiAK1234",
+            access_key_secret="MultiSecret5678",
+            workspace_id="100001",
+        )
+    )
+
+    monkeypatch.setattr(cli.ui, "is_interactive", lambda: True)
+    inputs = iter(
+        [
+            "n",    # Keep existing profile
+            "1,2",  # Multi-select both 4090 instances
+            "y",    # Generate new ed25519 keypair once
+            "",     # Default key path
+            "",     # Default comment
+            "y",    # Add all selected instances to ~/.ssh/config
+            "",     # Default alias for node A (`gpunodea`)
+            "",     # Default alias for node B (`gpunodeb`)
+        ]
+    )
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
+
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_caller_identity",
+        lambda self: CallerIdentity("123456789", "123456789", "arn:ram::123", "RAMUser"),
+    )
+    rows = [
+        {
+            "InstanceId": "dsw-multi001",
+            "InstanceName": "GpuNodeA",
+            "Status": "Running",
+            "UserId": "123456789",
+            "WorkspaceId": "100001",
+            "RequestedResource": {"GPU": "4", "GPUType": "RTX 4090"},
+        },
+        {
+            "InstanceId": "dsw-multi002",
+            "InstanceName": "GpuNodeB",
+            "Status": "Running",
+            "UserId": "123456789",
+            "WorkspaceId": "100001",
+            "RequestedResource": {"GPU": "4", "GPUType": "RTX 4090"},
+        },
+    ]
+    by_id = {r["InstanceId"]: r for r in rows}
+    monkeypatch.setattr(dsw_api.DswApiClient, "list_instances", lambda self, **kwargs: (rows, 2))
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_instance_verified",
+        lambda self, iid, uid, **kwargs: by_id[iid],
+    )
+    monkeypatch.setattr(cli, "test_key_auth", lambda **kwargs: (True, "ok"))
+
+    assert cli.main(["connect", "--no-ssh"]) == 0
+
+    managed = ssh_config.list_managed_hosts(tmp_path / "ssh" / "config")
+    assert [m["alias"] for m in managed] == ["gpunodea", "gpunodeb"]
+    assert [m["instance_id"] for m in managed] == ["dsw-multi001", "dsw-multi002"]
+
+    out = capsys.readouterr().out
+    assert "配置完成汇总" in out
+    assert "ssh gpunodea" in out
+    assert "ssh gpunodeb" in out
+
+
 def test_ssh_config_list_and_remove_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
