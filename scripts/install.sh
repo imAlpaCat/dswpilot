@@ -2,15 +2,15 @@
 # Standalone installer for dswpilot (single-file zero-dependency .pyz executable).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/<OWNER>/dswpilot/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/imAlpaCat/dswpilot/main/scripts/install.sh | bash
 #
 # Environment overrides:
-#   DSWPILOT_REPO         GitHub repo slug (default: OWNER/dswpilot)
+#   DSWPILOT_REPO         GitHub repo slug (default: imAlpaCat/dswpilot)
 #   DSWPILOT_VERSION      Release tag (default: latest)
 #   DSWPILOT_INSTALL_DIR  Destination bin directory (default: ~/.local/bin)
 set -euo pipefail
 
-REPO="${DSWPILOT_REPO:-OWNER/dswpilot}"
+REPO="${DSWPILOT_REPO:-imAlpaCat/dswpilot}"
 VERSION="${DSWPILOT_VERSION:-latest}"
 INSTALL_DIR="${DSWPILOT_INSTALL_DIR:-$HOME/.local/bin}"
 

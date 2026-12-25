@@ -51,9 +51,9 @@ dev = [
 dswpilot = "dswpilot.cli:entrypoint"
 
 [project.urls]
-Homepage = "https://github.com/OWNER/dswpilot"
-Repository = "https://github.com/OWNER/dswpilot"
-Issues = "https://github.com/OWNER/dswpilot/issues"
+Homepage = "https://github.com/imAlpaCat/dswpilot"
+Repository = "https://github.com/imAlpaCat/dswpilot"
+Issues = "https://github.com/imAlpaCat/dswpilot/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dswpilot"]

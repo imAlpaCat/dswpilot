@@ -45,7 +45,7 @@
 目标机仅需 `python3`（3.10+）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<OWNER>/dswpilot/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/imAlpaCat/dswpilot/main/scripts/install.sh | bash
 ```
 
 或从 GitHub Releases 直接下载 `dswpilot.pyz`：
@@ -59,13 +59,13 @@ mv dswpilot.pyz ~/.local/bin/dswpilot
 
 ```bash
 # uv
-uv tool install git+https://github.com/<OWNER>/dswpilot.git
+uv tool install git+https://github.com/imAlpaCat/dswpilot.git
 
 # pipx
-pipx install git+https://github.com/<OWNER>/dswpilot.git
+pipx install git+https://github.com/imAlpaCat/dswpilot.git
 
 # 从源码安装
-git clone https://github.com/<OWNER>/dswpilot.git
+git clone https://github.com/imAlpaCat/dswpilot.git
 cd dswpilot
 pip install -e .
 ```
