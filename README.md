@@ -82,7 +82,7 @@ dswpilot connect
 命令行会一步步引导你完成全部配置：
 
 1. **输入阿里云账号（AK / SK）**：终端会给出获取入口（`https://ram.console.aliyun.com/manage/ak`），隐藏输入后自动校验身份、选择地域并拉取你的 PAI 工作空间；
-2. **安装/检测 `proxyclient`**：如本机尚未安装，终端会提示当前架构与控制台下载路径，贴入本地文件路径或 HTTPS 链接即可自动安装；
+2. **自动获取/安装 `proxyclient`**：如本机尚未安装，自动按系统架构匹配[阿里云官方文档](https://help.aliyun.com/zh/pai/connect-to-a-dsw-instance-over-ssh)中的官方下载直链，你只需按回车确认即可自动下载、校验并安装；
 3. **选择目标 GPU 实例**：编号选择运行中或已停止的实例（已停止时可直接选择开启后台自动排队）；
 4. **选择/新建公私钥 & 远端填写公钥**：列出 `~/.ssh/*.pub` 供选择或一键新建 `ed25519` 密钥对；如远端尚未接受该公钥，支持通过已有 SSH 热写、OpenAPI 更新或 WebTerminal 单行命令粘贴并立即自动验收；
 5. **写入 `~/.ssh/config` 并直连**：询问是否加入 `~/.ssh/config`（例如别名 `gpu4090-a`），完成后随时直接：
@@ -121,7 +121,8 @@ dswpilot ssh-config list               # 查看由 dswpilot 托管的 Host 列�
 dswpilot ssh-config add <实例名> [--alias gpu4090] [-i ~/.ssh/id_ed25519]
 dswpilot ssh-config remove <别名>      # 安全移除托管块（不影响手写配置）
 dswpilot proxyclient status            # 查看检测到的 proxyclient 路径与版本
-dswpilot proxyclient install <本地路径或HTTPS链接>
+dswpilot proxyclient install           # 自动匹配当前平台官方直链，确认后一键下载安装
+dswpilot proxyclient install <路径或URL> # 也可手动指定本地文件或自定义 HTTPS 链接
 dswpilot profiles                      # 查看全部已保存账号配置（`-p <name>` 切换）
 ```
 

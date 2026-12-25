@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dswpilot"
-version = "0.1.1"
+version = "0.1.2"
 description = "零外部依赖的阿里云 PAI-DSW 自动驾驶 CLI：一站式 SSH 引导、远端密钥部署与无人值守 GPU 自动排队。"
 readme = "README.md"
 license = { text = "MIT" }

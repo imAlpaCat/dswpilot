@@ -26,7 +26,28 @@ ENV_PROXY_VARS: tuple[str, ...] = (
     "all_proxy",
 )
 
-OFFICIAL_DOC_URL = "https://help.aliyun.com/zh/pai/user-guide/dsw-proxyclient"
+OFFICIAL_DOC_URL = "https://help.aliyun.com/zh/pai/connect-to-a-dsw-instance-over-ssh"
+
+# Official download links extracted from Alibaba Cloud's PAI-DSW SSH documentation.
+OFFICIAL_DOWNLOAD_URLS: dict[str, str] = {
+    "linux/amd64": (
+        "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20221031/sbig/proxyclient"
+    ),
+    "darwin/amd64": (
+        "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20221031/vcbz/proxyclient"
+    ),
+    "darwin/arm64": (
+        "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250721/yymvxh/proxyclient"
+    ),
+    "windows/amd64": (
+        "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20230529/iwcp/proxyclient.exe"
+    ),
+}
+
+_DOC_LINK_RE = re.compile(
+    r'href=\\?"(https://help-static-aliyun-doc\.aliyuncs\.com/[^"\'\\<>]+proxyclient(?:\.exe)?)\\?"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
 
 _BINARY_MAGICS = (
     b"\x7fELF",  # Linux ELF
@@ -44,6 +65,58 @@ def current_platform_label() -> str:
     arch = platform.machine().lower()
     arch_map = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
     return f"{sys_name}/{arch_map.get(arch, arch)}"
+
+
+def parse_official_doc_urls(html: str) -> dict[str, str]:
+    """Parse platform -> official HTTPS proxyclient URL mappings from Aliyun doc HTML."""
+    found: dict[str, str] = {}
+    for match in _DOC_LINK_RE.finditer(html):
+        url = match.group(1)
+        label = re.sub(r"<[^>]+>", " ", match.group(2))
+        label = re.sub(r"\s+", " ", label).strip().lower()
+        if "linux" in label and ("x86" in label or "64" in label or "amd64" in label):
+            found.setdefault("linux/amd64", url)
+        elif "mac" in label and ("arm" in label or "ram64" in label or "apple" in label):
+            found.setdefault("darwin/arm64", url)
+        elif "mac" in label and ("x86" in label or "intel" in label or "64" in label):
+            found.setdefault("darwin/amd64", url)
+        elif "windows" in label or url.endswith(".exe"):
+            found.setdefault("windows/amd64", url)
+    return found
+
+
+def resolve_official_download_url(
+    platform_label: str | None = None,
+    *,
+    proxy: str = "",
+    fetch_doc: bool = True,
+) -> tuple[str | None, str]:
+    """Resolve official Aliyun proxyclient URL for the current platform.
+
+    Tries live doc parsing first (short timeout) and falls back cleanly to verified
+    built-in URLs from `OFFICIAL_DOC_URL`. Returns (url_or_none, source_label).
+    """
+    plat = platform_label or current_platform_label()
+    if fetch_doc:
+        proxies = {"https": proxy, "http": proxy} if proxy else {}
+        opener = build_opener(ProxyHandler(proxies))
+        req = Request(
+            OFFICIAL_DOC_URL,
+            headers={"User-Agent": f"dswpilot/{__version__}"},
+        )
+        try:
+            with opener.open(req, timeout=5) as resp:
+                html = resp.read(512 * 1024).decode("utf-8", errors="replace")
+            parsed = parse_official_doc_urls(html)
+            if plat in parsed:
+                return parsed[plat], "live-doc"
+        except (URLError, http.client.HTTPException, OSError):
+            pass
+
+    fallback = OFFICIAL_DOWNLOAD_URLS.get(plat)
+    if fallback:
+        return fallback, "builtin"
+    return None, "unsupported"
 
 
 def get_proxyclient_version(binary: Path) -> str | None:
@@ -147,7 +220,7 @@ def install_proxyclient(source: str, *, proxy: str = "") -> tuple[Path, str]:
             opener = build_opener(ProxyHandler(proxies))
             req = Request(source, headers={"User-Agent": f"dswpilot/{__version__}"})
             try:
-                with opener.open(req, timeout=60) as resp, tmp_path.open("wb") as out:
+                with opener.open(req, timeout=120) as resp, tmp_path.open("wb") as out:
                     shutil.copyfileobj(resp, out)
             except (URLError, http.client.HTTPException, OSError) as exc:
                 raise SshError(f"Failed to download proxyclient from {source}: {exc}") from exc

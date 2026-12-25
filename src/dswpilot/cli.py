@@ -50,6 +50,7 @@ from dswpilot.proxyclient import (
     find_proxyclient,
     get_proxyclient_version,
     install_proxyclient,
+    resolve_official_download_url,
 )
 from dswpilot.queue_engine import (
     cancel_queue_worker,
@@ -266,8 +267,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc = sub.add_parser("proxyclient", help="检测或安装阿里云 PAI-DSW 官方 proxyclient")
     pcsub = p_pc.add_subparsers(dest="pcaction", required=True, metavar="操作")
     pcsub.add_parser("status", help="查看当前检测到的 proxyclient 路径与版本")
-    pc_inst = pcsub.add_parser("install", help="从本地文件路径或 HTTPS 链接安装 proxyclient")
-    pc_inst.add_argument("source", help="本地二进制文件路径或 HTTPS 下载直链")
+    pc_inst = pcsub.add_parser(
+        "install", help="自动下载官方 proxyclient（或指定本地文件路径 / HTTPS 链接）"
+    )
+    pc_inst.add_argument(
+        "source",
+        nargs="?",
+        default=None,
+        help="可选：本地二进制文件路径或 HTTPS 下载直链（留空则自动匹配当前平台官方链接）",
+    )
+    pc_inst.add_argument("--yes", action="store_true", help="跳过确认直接下载官方二进制")
 
     # profiles
     sub.add_parser("profiles", help="列出全部已保存的账号配置")
@@ -422,23 +431,37 @@ def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
         ui.ok(f"已检测到 proxyclient：{pc}（{ver}）")
         return pc
 
+    plat = current_platform_label()
     ui.heading("安装阿里云 PAI-DSW 官方 proxyclient")
-    ui.warn(f"本机尚未找到 proxyclient 可执行文件（当前平台：{current_platform_label()}）。")
-    print(
-        "\n  如何获取官方 proxyclient：\n"
-        "    1. 打开阿里云 PAI-DSW 控制台，进入任意「运行中」实例\n"
-        "    2. 点击「远程连接」→「ProxyClient」，下载对应当前系统架构的二进制文件\n"
-        f"       官方文档：{OFFICIAL_DOC_URL}\n"
-        "    3. 下载后直接粘贴本地路径（如 ~/Downloads/proxyclient）或 HTTPS 下载直链，\n"
-        f"       dswpilot 会自动校验并安装到 {managed_proxyclient_path()}\n"
-    )
+    ui.warn(f"本机尚未找到 proxyclient 可执行文件（当前平台：{plat}）。")
     if not ui.is_interactive():
         raise FatalApiError(
-            "未找到 proxyclient，请先运行 `dswpilot proxyclient install <本地路径或HTTPS链接>`。"
+            "未找到 proxyclient，请先运行 `dswpilot proxyclient install --yes` 自动安装。"
+        )
+
+    official_url, _ = resolve_official_download_url(plat, proxy=profile.effective_proxy())
+    if official_url:
+        print(
+            f"\n  已匹配阿里云官方文档（{OFFICIAL_DOC_URL}）中的 {plat} 官方下载直链：\n"
+            f"    {official_url}\n"
+            f"  将自动下载、校验并安装到：{managed_proxyclient_path()}\n"
+        )
+        if ui.prompt_confirm("是否确认从阿里云官方直链自动下载安装 proxyclient？", default=True):
+            ui.info("正在从阿里云下载官方 proxyclient（约 14 MB）...")
+            try:
+                dst, ver = install_proxyclient(official_url, proxy=profile.effective_proxy())
+                ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
+                return dst
+            except DswPilotError as exc:
+                ui.warn(f"自动下载失败：{exc}")
+    else:
+        print(
+            f"\n  官方文档暂未提供 {plat} 的预编译直链，请查阅：\n"
+            f"    {OFFICIAL_DOC_URL}\n"
         )
 
     while True:
-        source = ui.prompt_text("请粘贴本地 proxyclient 文件路径或 HTTPS 下载链接")
+        source = ui.prompt_text("请粘贴本地 proxyclient 文件路径或自定义 HTTPS 下载链接")
         try:
             dst, ver = install_proxyclient(source, proxy=profile.effective_proxy())
             ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
@@ -1320,7 +1343,27 @@ def cmd_proxyclient(args: argparse.Namespace) -> int:
                 proxy = load_profile(args.profile).effective_proxy()
             except DswPilotError:
                 proxy = ""
-        dst, ver = install_proxyclient(args.source, proxy=proxy)
+        source = args.source
+        if not source:
+            plat = current_platform_label()
+            official_url, _ = resolve_official_download_url(plat, proxy=proxy)
+            if not official_url:
+                raise FatalApiError(
+                    f"暂未内置 {plat} 平台的官方 proxyclient 直链，请查阅 {OFFICIAL_DOC_URL} "
+                    "后手动传入路径或 HTTPS 链接。"
+                )
+            print(f"平台：{plat}")
+            print(f"官方链接：{official_url}")
+            print(f"安装路径：{managed_proxyclient_path()}")
+            if not args.yes:
+                if not ui.is_interactive():
+                    raise FatalApiError("非交互终端自动下载官方 proxyclient 请加 `--yes` 参数。")
+                if not ui.prompt_confirm("确认从阿里云官方直链下载安装？", default=True):
+                    print("已取消。")
+                    return 0
+            ui.info("正在下载官方 proxyclient（约 14 MB）...")
+            source = official_url
+        dst, ver = install_proxyclient(source, proxy=proxy)
         ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
         return 0
 
@@ -1397,7 +1440,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ver = get_proxyclient_version(pc) or "未知版本"
         ui.ok(f"proxyclient：{pc}（{ver}）")
     else:
-        ui.warn("未检测到 proxyclient，请运行 `dswpilot proxyclient install <本地路径或HTTPS链接>`。")
+        ui.warn("未检测到 proxyclient，请运行 `dswpilot proxyclient install` 一键下载官方客户端。")
         issues += 1
 
     region = profile.region if profile else "cn-beijing"

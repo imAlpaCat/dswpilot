@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 
 from dswpilot.errors import SshError
-from dswpilot.proxyclient import install_proxyclient
+from dswpilot.proxyclient import (
+    install_proxyclient,
+    parse_official_doc_urls,
+    resolve_official_download_url,
+)
 from dswpilot.ssh_keys import (
     build_remote_install_key_script,
     build_webterminal_paste_command,
@@ -72,6 +76,27 @@ def test_remote_install_script_is_idempotent_and_injection_safe(tmp_path: Path) 
 def test_install_proxyclient_rejects_plaintext_http() -> None:
     with pytest.raises(SshError, match="http://"):
         install_proxyclient("http://example.com/proxyclient")
+
+
+def test_parse_and_resolve_official_proxyclient_urls() -> None:
+    sample_html = (
+        '<a href="https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20221031/sbig/proxyclient">Linux X86 64<span></span>版本</a>'
+        '<a href="https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20221031/vcbz/proxyclient">Mac X86 64版本</a>'
+        '<a href="https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250721/yymvxh/proxyclient">MAC_RAM64</a>'
+        '<a href="https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20230529/iwcp/proxyclient.exe">Windows X86 64版本</a>'
+    )
+    parsed = parse_official_doc_urls(sample_html)
+    assert parsed["linux/amd64"].endswith("/sbig/proxyclient")
+    assert parsed["darwin/amd64"].endswith("/vcbz/proxyclient")
+    assert parsed["darwin/arm64"].endswith("/yymvxh/proxyclient")
+    assert parsed["windows/amd64"].endswith("/iwcp/proxyclient.exe")
+
+    url, src = resolve_official_download_url("linux/amd64", fetch_doc=False)
+    assert url is not None and url.startswith("https://help-static-aliyun-doc.aliyuncs.com/")
+    assert src == "builtin"
+
+    missing_url, missing_src = resolve_official_download_url("linux/riscv64", fetch_doc=False)
+    assert missing_url is None and missing_src == "unsupported"
 
 
 @pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
