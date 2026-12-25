@@ -1,0 +1,158 @@
+"""End-to-end CLI argument parsing and interactive `connect` workflow tests."""
+from __future__ import annotations
+
+import builtins
+import json
+import shutil
+import stat
+from pathlib import Path
+
+import pytest
+
+from dswpilot import cli, config, dsw_api, ssh_config
+from dswpilot.dsw_api import CallerIdentity, WorkspaceInfo
+
+
+def test_normalize_argv_queue_shorthands() -> None:
+    assert cli.normalize_argv(["q", "gpu4090"]) == ["q", "start", "gpu4090"]
+    assert cli.normalize_argv(["-p", "work", "q", "gpu4090", "--max-hours", "4"]) == [
+        "-p",
+        "work",
+        "q",
+        "start",
+        "gpu4090",
+        "--max-hours",
+        "4",
+    ]
+    assert cli.normalize_argv(["q"]) == ["q", "ls"]
+    assert cli.normalize_argv(["q", "ls"]) == ["q", "ls"]
+    assert cli.normalize_argv(["q", "cancel", "gpu4090"]) == ["q", "cancel", "gpu4090"]
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+def test_connect_wizard_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("DSWPILOT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("DSWPILOT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("DSWPILOT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DSWPILOT_SSH_DIR", str(tmp_path / "ssh"))
+
+    # Create a fake executable proxyclient stub.
+    fake_pc = tmp_path / "fake_proxyclient"
+    fake_pc.write_text("#!/bin/sh\necho 'proxyclient version 1.1.1'\n", encoding="utf-8")
+    fake_pc.chmod(0o755)
+    monkeypatch.setenv("DSWPILOT_PROXYCLIENT", str(fake_pc))
+
+    # Simulate interactive TTY + scripted user answers.
+    monkeypatch.setattr(cli.ui, "is_interactive", lambda: True)
+    secrets_iter = iter(["LTAI5tWizardAK1234", "WizardSecretKey5678", ""])
+    monkeypatch.setattr(cli.ui, "prompt_secret", lambda _label, allow_empty=False: next(secrets_iter))
+
+    inputs = iter(
+        [
+            "1",  # Region: cn-beijing
+            "1",  # Workspace: ws-1
+            "1",  # Instance: GpuNodeA
+            "y",  # Generate new ed25519 keypair
+            "",   # Default key path
+            "",   # Default key comment
+            "y",  # Add to ~/.ssh/config
+            "",   # Accept suggested lowercase alias `gpunodea`
+        ]
+    )
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
+
+    # Mock Aliyun API + SSH key auth check.
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_caller_identity",
+        lambda self: CallerIdentity("123456789", "123456789", "arn:ram::123", "RAMUser"),
+    )
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "list_workspaces",
+        lambda self: [WorkspaceInfo("100001", "ml-lab", "ML Lab", "ENABLED")],
+    )
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "list_instances",
+        lambda self, **kwargs: (
+            [
+                {
+                    "InstanceId": "dsw-test4090abc",
+                    "InstanceName": "GpuNodeA",
+                    "Status": "Running",
+                    "UserId": "123456789",
+                    "WorkspaceId": "100001",
+                    "RequestedResource": {"GPU": "4", "GPUType": "RTX 4090"},
+                }
+            ],
+            1,
+        ),
+    )
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_instance_verified",
+        lambda self, iid, uid, **kwargs: {
+            "InstanceId": iid,
+            "InstanceName": "GpuNodeA",
+            "Status": "Running",
+            "UserId": uid,
+            "WorkspaceId": "100001",
+        },
+    )
+    monkeypatch.setattr(cli, "test_key_auth", lambda **kwargs: (True, "ok"))
+
+    rc = cli.main(["connect", "--no-ssh"])
+    assert rc == 0
+
+    # Verify config, synced proxyclient credentials, generated keypair, and ~/.ssh/config.
+    prof = config.load_profile("default")
+    assert prof.region == "cn-beijing"
+    assert prof.workspace_id == "100001"
+    assert Path(prof.default_identity_file).is_file()
+
+    pc_cred = tmp_path / "cfg" / "proxyclient.default.json"
+    assert stat.S_IMODE(pc_cred.stat().st_mode) == 0o600
+    assert json.loads(pc_cred.read_text(encoding="utf-8"))["accesskeyid"] == "LTAI5tWizardAK1234"
+
+    managed = ssh_config.list_managed_hosts(tmp_path / "ssh" / "config")
+    assert len(managed) == 1
+    assert managed[0]["alias"] == "gpunodea"
+    assert managed[0]["instance_id"] == "dsw-test4090abc"
+
+    out = capsys.readouterr().out
+    assert "ssh gpunodea" in out
+    assert "WizardSecretKey5678" not in out
+
+
+def test_ssh_cli_parses_trailing_options() -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(["ssh", "mybox", "-i", "/tmp/id_ed25519", "--all", "--", "nvidia-smi", "-L"])
+    assert args.target == "mybox"
+    assert args.identity == "/tmp/id_ed25519"
+    assert args.all is True
+    assert args.remote_cmd == ["nvidia-smi", "-L"]
+
+
+def test_ssh_config_list_and_remove_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("DSWPILOT_SSH_DIR", str(tmp_path / "ssh"))
+    monkeypatch.setenv("DSWPILOT_STATE_DIR", str(tmp_path / "state"))
+
+    ssh_config.upsert_ssh_host(
+        ssh_config.SshHostEntry(
+            alias="gpu-a",
+            instance_id="dsw-aaa",
+            region="cn-beijing",
+            proxyclient_bin=tmp_path / "pc",
+            cred_path=tmp_path / "cred.json",
+        )
+    )
+    assert cli.main(["ssh-config", "list"]) == 0
+    assert "gpu-a" in capsys.readouterr().out
+
+    assert cli.main(["ssh-config", "remove", "gpu-a"]) == 0
+    assert ssh_config.list_managed_hosts() == []
