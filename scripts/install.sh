@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Standalone installer for dswpilot (single-file zero-dependency .pyz executable).
+# dswpilot 单文件独立安装脚本（零外部依赖 .pyz 可执行包）。
 #
-# Usage:
+# 用法：
 #   curl -fsSL https://raw.githubusercontent.com/imAlpaCat/dswpilot/main/scripts/install.sh | bash
 #
-# Environment overrides:
-#   DSWPILOT_REPO         GitHub repo slug (default: imAlpaCat/dswpilot)
-#   DSWPILOT_VERSION      Release tag (default: latest)
-#   DSWPILOT_INSTALL_DIR  Destination bin directory (default: ~/.local/bin)
+# 可选环境变量：
+#   DSWPILOT_REPO         GitHub 仓库（默认：imAlpaCat/dswpilot）
+#   DSWPILOT_VERSION      发布版本 tag（默认：latest）
+#   DSWPILOT_INSTALL_DIR  安装目录（默认：~/.local/bin）
 set -euo pipefail
 
 REPO="${DSWPILOT_REPO:-imAlpaCat/dswpilot}"
@@ -15,7 +15,7 @@ VERSION="${DSWPILOT_VERSION:-latest}"
 INSTALL_DIR="${DSWPILOT_INSTALL_DIR:-$HOME/.local/bin}"
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "error: python3 (>= 3.10) is required to run dswpilot." >&2
+  echo "错误：运行 dswpilot 需要 python3（3.10 及以上版本）。" >&2
   exit 1
 fi
 
@@ -23,7 +23,7 @@ python3 - <<'PY'
 import sys
 if sys.version_info < (3, 10):
     sys.stderr.write(
-        f"error: Python 3.10+ is required (found {sys.version.split()[0]}).\n"
+        f"错误：需要 Python 3.10 及以上版本（当前检测到 {sys.version.split()[0]}）。\n"
     )
     sys.exit(1)
 PY
@@ -37,7 +37,7 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Downloading dswpilot (${VERSION}) from ${BASE_URL}..."
+echo "正在从 ${BASE_URL} 下载 dswpilot (${VERSION})..."
 curl -fsSL "${BASE_URL}/dswpilot.pyz" -o "${TMP_DIR}/dswpilot.pyz"
 
 if curl -fsSL "${BASE_URL}/dswpilot.pyz.sha256" -o "${TMP_DIR}/dswpilot.pyz.sha256" 2>/dev/null; then
@@ -46,23 +46,23 @@ if curl -fsSL "${BASE_URL}/dswpilot.pyz.sha256" -o "${TMP_DIR}/dswpilot.pyz.sha2
   elif command -v shasum >/dev/null 2>&1; then
     (cd "$TMP_DIR" && shasum -a 256 -c dswpilot.pyz.sha256)
   else
-    echo "warning: neither sha256sum nor shasum found; skipped SHA-256 verification." >&2
+    echo "警告：未找到 sha256sum / shasum，已跳过 SHA-256 校验。" >&2
   fi
 else
-  echo "warning: checksum file dswpilot.pyz.sha256 not available; skipped SHA-256 verification." >&2
+  echo "警告：未获取到校验文件 dswpilot.pyz.sha256，已跳过 SHA-256 校验。" >&2
 fi
 
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${TMP_DIR}/dswpilot.pyz" "${INSTALL_DIR}/dswpilot"
 
-echo "Installed: $("${INSTALL_DIR}/dswpilot" --version) -> ${INSTALL_DIR}/dswpilot"
+echo "安装成功：$("${INSTALL_DIR}/dswpilot" --version) -> ${INSTALL_DIR}/dswpilot"
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    echo "Hint: add ${INSTALL_DIR} to your PATH:"
+    echo "提示：请将 ${INSTALL_DIR} 加入 PATH："
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
 
-echo "Next step: run 'dswpilot connect' to set up your account, SSH keys, and instance."
+echo "下一步：运行 'dswpilot connect' 按引导完成账号登录、密钥配置与 4090 实例直连。"

@@ -124,12 +124,14 @@ def test_connect_wizard_end_to_end(
 
     out = capsys.readouterr().out
     assert "ssh gpunodea" in out
+    assert "https://ram.console.aliyun.com/manage/ak" in out
     assert "WizardSecretKey5678" not in out
 
 
 def test_ssh_cli_parses_trailing_options() -> None:
-    parser = cli.build_parser()
-    args = parser.parse_args(["ssh", "mybox", "-i", "/tmp/id_ed25519", "--all", "--", "nvidia-smi", "-L"])
+    args = cli.parse_cli_argv(
+        ["ssh", "mybox", "-i", "/tmp/id_ed25519", "--all", "--", "nvidia-smi", "-L"]
+    )
     assert args.target == "mybox"
     assert args.identity == "/tmp/id_ed25519"
     assert args.all is True

@@ -1,51 +1,62 @@
 # dswpilot
 
-[![CI](https://img.shields.io/badge/CI-pytest%20%7C%20ruff%20%7C%20mypy-blue)](.github/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](#installation)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#architecture)
+[![CI](https://github.com/imAlpaCat/dswpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/imAlpaCat/dswpilot/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](#安装方式)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#架构一览)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[简体中文](README.md) | [English](README.en.md)
 
-**Zero-dependency CLI autopilot for Alibaba Cloud PAI-DSW.**
+**零外部依赖的阿里云 PAI-DSW 自动驾驶 CLI 工具。**
 
-Go from a bare Linux/macOS machine to passwordless `ssh` on your PAI-DSW GPU instances (4090 / A100 / H20, etc.) in one guided command — **no Alibaba Cloud CLI, no heavy SDKs, no VPC/NAT gateway, and no jump host required**.
+在一台刚开出来的裸 Linux / macOS 开发机上，用一条命令走完保姆级向导：  
+**输入阿里云账号 → 自动发现工作空间与 4090 / GPU 实例 → 选择或生成 SSH 公私钥 → 远端写入公钥 → 询问并幂等写入 `~/.ssh/config` → 直接 `ssh` 连接**，同时内置无人值守后台自动排队抢卡。
 
----
-
-## Why `dswpilot`?
-
-Connecting to Alibaba Cloud PAI-DSW over SSH usually means juggling 5 manual steps: downloading `proxyclient`, entering AccessKeys twice, figuring out RAM permissions and Workspace IDs, manually copying SSH public keys into remote `authorized_keys`, hand-editing `~/.ssh/config`, and constantly re-clicking "Start" when GPUs are busy.
-
-`dswpilot` turns that into a clean, auditable, zero-dependency CLI:
-
-- **Guided one-stop `connect` wizard**: Enter your Alibaba Cloud credentials once -> auto-discover your workspaces & instances -> pick an existing SSH keypair or generate a fresh `ed25519` keypair -> provision the public key onto the remote instance -> optionally add a clean, idempotent `Host` entry to `~/.ssh/config` -> connect immediately.
-- **Zero runtime dependencies**: Built purely on the Python 3.10+ standard library, including a built-in Alibaba Cloud OpenAPI V3 (`ACS3-HMAC-SHA256`) signer. Ships as a single `<45 KiB` executable `.pyz` or standard `uv` / `pipx` / `pip` package.
-- **Synchronized `0600` credentials**: Automatically syncs the `proxyclient` credential JSON with strict `0600` permissions (fixing official `proxyclient config`'s default `0644`).
-- **Automatic ambient-proxy bypass**: Strips `http_proxy` / `https_proxy` / `ALL_PROXY` in `ProxyCommand` by default so Aliyun DSW gateways connect in ~1s instead of stalling on system proxy probes.
-- **Unattended GPU auto-queuing (`dswpilot q <instance>`)**: Detached background daemon with exponential backoff on rapid failures, automatic backoff reset after stable queuing, webhook alerts (Feishu / DingTalk / Slack / Discord / custom JSON), and optional `--on-ready` remote hook.
-- **Safety by design**: Verifies caller identity via `sts:GetCallerIdentity`, refuses to operate on instances owned by other users, backs up `~/.ssh/config` before editing, and uses fenced managed blocks so your hand-written SSH entries are never touched.
+无需安装 `aliyun` CLI、无需笨重 SDK、无需 VPC 内网打通或购买公网 NAT/EIP、无需跳板机。
 
 ---
 
-## Installation
+## 核心特性
 
-### Option 1: Standalone single-file executable (recommended for bare servers)
+- **一站式 `connect` 中文引导向导**：
+  - 内置获取指引，隐藏输入阿里云 AccessKey（支持主账号 / RAM 子账号 / STS），自动校验身份并拉取 PAI 工作空间；
+  - 交互选择目标实例（显示名称、状态、GPU 规格与实例 ID）；若实例未开机，可直接一键启动或转入后台自动排队；
+  - 扫描 `~/.ssh/*.pub` 选择现有公私钥，或一键生成全新 `ed25519` 密钥对；
+  - 自动检测免密连通性；未配置公钥时提供**三级远端写入方案**（已有 SSH 通道热追加 / PAI-DSW `UpdateInstance` OpenAPI / WebTerminal 单行命令粘贴 + 回车自动验收）；
+  - 询问是否加入 `~/.ssh/config`，自动备份原文件、用标记块幂等更新，不破坏任何手写配置。
+- **真正零第三方依赖 + 独立单文件下载**：
+  - 仅依赖 Python 3.10+ 标准库，内置阿里云 OpenAPI V3 签名（`ACS3-HMAC-SHA256`）；
+  - 打包为单个约 `45 KiB` 的可执行 `.pyz` 文件，裸机 `curl | bash` 或直接下载赋权即可运行；也支持 `uv` / `pipx` / `pip`。
+- **细节与安全拉满**：
+  - 一次登录自动同步写入 `dswpilot` 与官方 `proxyclient` 两份 `0600` 凭据（修复官方 `proxyclient config` 默认写出 `0644` 的权限隐患）；
+  - `ProxyCommand` 默认使用 `env -u http_proxy ...` 屏蔽系统代理环境变量，避免阿里云网关建连被代理探测拖慢到 7–8 秒；
+  - 默认建议全小写 SSH 别名，避免 OpenSSH `Host` 区分大小写导致的 `Could not resolve hostname` 踩坑；
+  - 每次操作通过 `sts:GetCallerIdentity` 校验归属，绝不误操作他人实例。
+- **无人值守后台自动排队（`dswpilot q <实例名>`）**：
+  - 原生独立守护进程 + `flock` 文件锁探活，无需依赖 `tmux` 或外部进程管理器；
+  - 遇平台排队超时自动重排、连续快速失败自动指数退避（`1m → 2m → 5m → 10m`）、稳定排队 3 分钟后自动重置退避；
+  - 支持飞书 / 钉钉 / Slack / Discord / 自定义 Webhook 通知（经环境变量传参防 `ps` 泄漏），以及实例就绪后 `--on-ready "<cmd>"` 远端自动钩子。
 
-Requires only `python3` (3.10+):
+---
+
+## 安装方式
+
+### 方式一：单文件独立下载（推荐，最适合裸机 / 集群开发机）
+
+目标机仅需系统自带 `python3`（3.10+）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/imAlpaCat/dswpilot/main/scripts/install.sh | bash
 ```
 
-Or download `dswpilot.pyz` directly from GitHub Releases:
+或直接从 [GitHub Releases](https://github.com/imAlpaCat/dswpilot/releases) 下载 `dswpilot.pyz`：
 
 ```bash
 chmod +x dswpilot.pyz
 mv dswpilot.pyz ~/.local/bin/dswpilot
 ```
 
-### Option 2: `uv` / `pipx` / `pip`
+### 方式二：使用 `uv` / `pipx` / `pip`
 
 ```bash
 # uv
@@ -54,7 +65,7 @@ uv tool install git+https://github.com/imAlpaCat/dswpilot.git
 # pipx
 pipx install git+https://github.com/imAlpaCat/dswpilot.git
 
-# editable local install
+# 从源码安装
 git clone https://github.com/imAlpaCat/dswpilot.git
 cd dswpilot
 pip install -e .
@@ -62,63 +73,64 @@ pip install -e .
 
 ---
 
-## Quick Start
+## 1 分钟快速上手
 
 ```bash
-# Run the interactive setup wizard (account -> instance -> SSH key -> remote key -> ~/.ssh/config)
 dswpilot connect
 ```
 
-What `dswpilot connect` walks you through:
+命令行会一步步引导你完成全部配置：
 
-1. **Account & Workspace**: Prompts (hidden) for AccessKey ID & Secret, verifies via `sts:GetCallerIdentity`, lists your PAI workspaces in the selected region, and writes `0600` configs for both `dswpilot` and `proxyclient`.
-2. **`proxyclient` check**: Auto-detects an existing `proxyclient` binary or installs it from a local path / direct HTTPS URL into `~/.local/share/dswpilot/bin/proxyclient`.
-3. **Instance selection**: Lists your instances with status and GPU spec. If the target is `Stopped`, offers to start it or launch unattended auto-queuing.
-4. **SSH keypair & remote public key**: Lets you pick any existing `~/.ssh/*.pub` keypair or generate a new `ed25519` keypair. Tests passwordless SSH; if not accepted yet, guides you through:
-   - Pushing the key over an existing SSH key or password (`authorized_keys` idempotently updated with `700`/`600` permissions),
-   - Updating via PAI-DSW `UpdateInstance` OpenAPI, or
-   - Copying a single injection-safe one-liner into DSW WebTerminal and verifying immediately on Enter.
-5. **`~/.ssh/config` integration**: Asks whether to add a managed `Host <alias>` block (with automatic backup to `~/.ssh/config.dswpilot.bak`), then lets you jump straight into `ssh <alias>`.
+1. **输入阿里云账号（AK / SK）**：终端会给出获取入口（`https://ram.console.aliyun.com/manage/ak`），隐藏输入后自动校验身份、选择地域并拉取你的 PAI 工作空间；
+2. **安装/检测 `proxyclient`**：如本机尚未安装，终端会提示当前架构与控制台下载路径，贴入本地文件路径或 HTTPS 链接即可自动安装；
+3. **选择目标 GPU 实例**：编号选择运行中或已停止的实例（已停止时可直接选择开启后台自动排队）；
+4. **选择/新建公私钥 & 远端填写公钥**：列出 `~/.ssh/*.pub` 供选择或一键新建 `ed25519` 密钥对；如远端尚未接受该公钥，支持通过已有 SSH 热写、OpenAPI 更新或 WebTerminal 单行命令粘贴并立即自动验收；
+5. **写入 `~/.ssh/config` 并直连**：询问是否加入 `~/.ssh/config`（例如别名 `gpu4090-a`），完成后随时直接：
+   ```bash
+   ssh gpu4090-a
+   ```
+   也自动支持 `scp`、`rsync`、`ssh -L` 端口转发与 VS Code / Cursor Remote-SSH。
 
 ---
 
-## Command Reference
+## 常用命令速查
 
 ```bash
-# Guided setup & connection
-dswpilot connect [target]              # Full interactive onboarding & SSH setup
-dswpilot init                          # Configure or update credentials/region/workspace
-dswpilot doctor                        # Diagnose Python, SSH, proxyclient, permissions, and API reachability
+# 交互式配置与环境体检
+dswpilot connect [实例名或ID]          # 一站式引导：账号 → 实例 → 公私钥 → 远端公钥 → ~/.ssh/config
+dswpilot init                          # 单独配置或更新账号/地域/工作空间
+dswpilot doctor                        # 体检 Python、SSH、proxyclient、凭据权限与网络直连
 
-# Instance operations
-dswpilot ls [--all] [--json]           # List instances (with spec and queue status)
-dswpilot status <target> [--json]      # Inspect instance details
-dswpilot events <target> [-n 20]       # View recent PAI-DSW system events
-dswpilot start <target>                # Idempotent StartInstance
-dswpilot stop <target>                 # Stop instance (interactive confirmation)
-dswpilot ssh <target> [-- <cmd>]       # Direct SSH via proxyclient (even without ~/.ssh/config)
+# 实例查询与启停
+dswpilot ls [--all] [--json]           # 查看本人名下全部实例、规格与排队状态
+dswpilot status <实例名> [--json]      # 查看单台实例详情
+dswpilot events <实例名> [-n 20]       # 查看平台系统事件（定位启动/排队失败原因）
+dswpilot start <实例名>                # 单次启动（幂等）
+dswpilot stop <实例名>                 # 交互确认后停止实例
+dswpilot ssh <实例名> [-- <远端命令>]  # 无需写 ~/.ssh/config 也可直接 SSH
 
-# Unattended background auto-queuing
-dswpilot q <target>                    # Shorthand for `dswpilot queue start <target>`
-dswpilot q <target> --max-hours 8 --webhook --on-ready "nvidia-smi"
-dswpilot q ls [target]                 # View background queue workers
-dswpilot q logs <target> -f            # Tail queue logs
-dswpilot q cancel <target>             # Stop the queue worker only (never stops the instance)
+# 后台持续自动排队
+dswpilot q <实例名>                    # 简写，等价于 dswpilot queue start <实例名>
+dswpilot q <实例名> --max-hours 8 --webhook --on-ready "nvidia-smi"
+dswpilot q ls [实例名]                 # 查看所有后台排队任务
+dswpilot q logs <实例名> -f            # 实时跟踪排队日志
+dswpilot q cancel <实例名>             # 仅停掉排队守护进程，绝不停掉实例本身
 
-# SSH config & proxyclient helpers
-dswpilot ssh-config list               # List dswpilot-managed entries in ~/.ssh/config
-dswpilot ssh-config add <target> [--alias my4090] [-i ~/.ssh/id_ed25519]
-dswpilot ssh-config remove <alias>     # Remove a managed block cleanly
-dswpilot proxyclient status            # Show detected proxyclient path & version
-dswpilot proxyclient install <path-or-url>
-dswpilot profiles                      # List saved profiles (use `-p <name>` to switch)
+# ~/.ssh/config 与 proxyclient 管理
+dswpilot ssh-config list               # 查看由 dswpilot 托管的 Host 列表
+dswpilot ssh-config add <实例名> [--alias gpu4090] [-i ~/.ssh/id_ed25519]
+dswpilot ssh-config remove <别名>      # 安全移除托管块（不影响手写配置）
+dswpilot proxyclient status            # 查看检测到的 proxyclient 路径与版本
+dswpilot proxyclient install <本地路径或HTTPS链接>
+dswpilot profiles                      # 查看全部已保存账号配置（`-p <name>` 切换）
 ```
 
 ---
 
-## Minimal RAM Policy (for RAM Sub-accounts)
+## 准备工作：获取 AccessKey 与 RAM 最小权限策略
 
-If you use an Alibaba Cloud RAM user rather than the root account, ensure it has permissions for PAI-DSW + `paidsw:GetToken` (required by `proxyclient`):
+- **AccessKey 获取地址**：登录阿里云控制台 → [AccessKey 管理](https://ram.console.aliyun.com/manage/ak)（右上角头像 → AccessKey 管理）。
+- **RAM 子账号最小权限策略**（主账号在 RAM 控制台创建自定义策略并授权给子账号；其中 `paidsw:GetToken` 是官方 `proxyclient` 建连必需权限）：
 
 ```json
 {
@@ -144,36 +156,36 @@ If you use an Alibaba Cloud RAM user rather than the root account, ensure it has
 
 ---
 
-## Architecture
+## 架构一览
 
 ```text
-Local Machine (Linux / macOS)
- ├── dswpilot CLI (Python 3.10+ stdlib only)
- │    ├── aliyun_v3.py     ──▶ HTTPS V3 (ACS3-HMAC-SHA256) ──▶ STS / AIWorkspace / PAI-DSW OpenAPI
+本地机器 / 裸开发机 (Linux / macOS)
+ ├── dswpilot CLI（纯 Python 3.10+ 标准库，零外部依赖）
+ │    ├── aliyun_v3.py     ──▶ HTTPS V3 签名 ──▶ STS / AIWorkspace / PAI-DSW OpenAPI
  │    ├── config.py        ──▶ ~/.config/dswpilot/{config.json, proxyclient.<profile>.json} (0600)
- │    ├── ssh_keys.py      ──▶ ~/.ssh/*.pub discovery, ssh-keygen, remote authorized_keys provisioning
- │    ├── ssh_config.py    ──▶ ~/.ssh/config fenced blocks + backup (0600)
- │    └── queue_engine.py  ──▶ Detached background daemon (~/.local/state/dswpilot/queues/)
- └── OpenSSH + proxyclient ──▶ Direct TLS tunnel ──▶ PAI-DSW Instance :22 (root)
+ │    ├── ssh_keys.py      ──▶ 扫描/生成公私钥 + 远端 authorized_keys 三级部署
+ │    ├── ssh_config.py    ──▶ ~/.ssh/config 标记块幂等维护 + 自动备份 (0600)
+ │    └── queue_engine.py  ──▶ 原生后台守护进程 (~/.local/state/dswpilot/queues/)
+ └── OpenSSH + proxyclient ──▶ 公网直连加密隧道 ──▶ PAI-DSW 实例 :22 (root)
 ```
 
 ---
 
-## Development
+## 本地开发与构建
 
 ```bash
-# Run offline unit tests (no Alibaba Cloud credentials needed)
+# 运行全部离线单元测试（无需真实阿里云凭据）
 PYTHONPATH=src pytest -v
 
-# Lint & typecheck
+# 代码风格与静态类型检查
 ruff check src tests scripts
 mypy src
 
-# Build standalone executable (.pyz) + wheel/sdist
+# 构建单文件独立可执行包 (.pyz) 与 wheel/sdist
 python3 scripts/build_pyz.py
 python3 -m build
 ```
 
-## License
+## 开源协议
 
 [MIT](LICENSE)

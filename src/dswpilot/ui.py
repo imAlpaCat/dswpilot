@@ -65,7 +65,7 @@ def warn(msg: str) -> None:
 
 
 def err(msg: str) -> None:
-    print(f"error: {msg}", file=sys.stderr)
+    print(f"错误：{msg}", file=sys.stderr)
 
 
 def is_interactive() -> bool:
@@ -73,7 +73,7 @@ def is_interactive() -> bool:
 
 
 def prompt_text(label: str, *, default: str = "", allow_empty: bool = False) -> str:
-    suffix = f" [{default}]" if default else ""
+    suffix = f" [默认: {default}]" if default else ""
     while True:
         val = input(f"{label}{suffix}: ").strip()
         if not val:
@@ -81,7 +81,7 @@ def prompt_text(label: str, *, default: str = "", allow_empty: bool = False) -> 
                 return default
             if allow_empty:
                 return ""
-            print("  Input cannot be empty. Please try again.")
+            print("  输入不能为空，请重新输入。")
             continue
         return val
 
@@ -93,13 +93,11 @@ def prompt_secret(label: str, *, allow_empty: bool = False) -> str:
             while True:
                 val = getpass.getpass(f"{label}: ").strip()
                 if not val and not allow_empty:
-                    print("  Input cannot be empty. Please try again.")
+                    print("  输入不能为空，请重新输入。")
                     continue
                 return val
         except getpass.GetPassWarning as exc:
-            raise DswPilotError(
-                "Terminal cannot hide secret input safely; aborted."
-            ) from exc
+            raise DswPilotError("当前终端无法安全隐藏敏感输入，已取消操作。") from exc
 
 
 def prompt_confirm(label: str, *, default: bool = True) -> bool:
@@ -112,7 +110,7 @@ def prompt_confirm(label: str, *, default: bool = True) -> bool:
             return True
         if ans in ("n", "no"):
             return False
-        print("  Please answer y or n.")
+        print("  请输入 y 或 n。")
 
 
 def prompt_choice(
@@ -137,19 +135,19 @@ def prompt_choice(
     default_num = default_index + 1 if items else (custom_num or 1)
     max_num = custom_num if custom_num is not None else len(items)
     while True:
-        raw = input(f"{label} [1-{max_num}, default {default_num}]: ").strip()
+        raw = input(f"{label} [1-{max_num}，默认 {default_num}]: ").strip()
         if not raw:
             choice = default_num
         elif raw.isdecimal():
             choice = int(raw)
         else:
-            print(f"  Enter a number between 1 and {max_num}.")
+            print(f"  请输入 1 到 {max_num} 之间的数字。")
             continue
         if custom_num is not None and choice == custom_num:
             return -1, ""
         if 1 <= choice <= len(items):
             return choice - 1, items[choice - 1]
-        print(f"  Enter a number between 1 and {max_num}.")
+        print(f"  请输入 1 到 {max_num} 之间的数字。")
 
 
 def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:

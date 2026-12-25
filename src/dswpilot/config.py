@@ -21,13 +21,13 @@ DEFAULT_PROFILE = "default"
 CONFIG_SCHEMA_VERSION = 1
 
 COMMON_REGIONS: tuple[tuple[str, str], ...] = (
-    ("cn-beijing", "China (Beijing)"),
-    ("cn-shanghai", "China (Shanghai)"),
-    ("cn-hangzhou", "China (Hangzhou)"),
-    ("cn-shenzhen", "China (Shenzhen)"),
-    ("cn-wulanchabu", "China (Ulanqab)"),
-    ("cn-hongkong", "China (Hong Kong)"),
-    ("ap-southeast-1", "Singapore"),
+    ("cn-beijing", "华北2（北京）"),
+    ("cn-shanghai", "华东2（上海）"),
+    ("cn-hangzhou", "华东1（杭州）"),
+    ("cn-shenzhen", "华南1（深圳）"),
+    ("cn-wulanchabu", "华北6（乌兰察布）"),
+    ("cn-hongkong", "中国香港"),
+    ("ap-southeast-1", "新加坡"),
 )
 
 

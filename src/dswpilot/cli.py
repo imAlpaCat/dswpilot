@@ -1,4 +1,4 @@
-"""Unified CLI entrypoint for dswpilot."""
+"""dswpilot 统一命令行入口（默认中文交互与新手引导）。"""
 from __future__ import annotations
 
 import argparse
@@ -80,10 +80,11 @@ from dswpilot.ssh_keys import (
 )
 
 QUEUE_SUBACTIONS = {"start", "ls", "list", "status", "logs", "cancel", "stop", "_worker"}
+AK_CONSOLE_URL = "https://ram.console.aliyun.com/manage/ak"
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
-    """Allow concise `dswpilot q <target>` as shorthand for `dswpilot q start <target>`."""
+    """支持 `dswpilot q <实例名>` 简写为 `dswpilot q start <实例名>`。"""
     out = list(argv)
     idx = 0
     while idx < len(out) and out[idx].startswith("-"):
@@ -104,12 +105,31 @@ def normalize_argv(argv: list[str]) -> list[str]:
     return [*out[: idx + 1], "start", *out[idx + 1 :]]
 
 
+def parse_cli_argv(raw_argv: list[str]) -> argparse.Namespace:
+    """跨 Python 3.10–3.13 稳定解析命令行参数（含 `ssh ... -- <带选项的远端命令>`）。"""
+    normalized = normalize_argv(raw_argv)
+    passthrough: list[str] = []
+    if "--" in normalized:
+        sep = normalized.index("--")
+        passthrough = normalized[sep + 1 :]
+        normalized = normalized[:sep]
+
+    parser = build_parser()
+    args = parser.parse_args(normalized)
+    if passthrough:
+        if args.command == "ssh":
+            args.remote_cmd = [*list(args.remote_cmd or []), *passthrough]
+        else:
+            parser.error(f"未识别的参数: {' '.join(passthrough)}")
+    return args
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dswpilot",
         description=(
-            "Zero-dependency CLI autopilot for Alibaba Cloud PAI-DSW: "
-            "interactive SSH & key setup, instance control, and unattended GPU auto-queuing."
+            "零外部依赖的阿里云 PAI-DSW 自动驾驶 CLI："
+            "一站式 SSH 引导与密钥部署、实例启停控制、无人值守后台自动排队抢卡。"
         ),
     )
     parser.add_argument(
@@ -119,101 +139,103 @@ def build_parser() -> argparse.ArgumentParser:
         "-p",
         "--profile",
         default=None,
-        help="Profile name to use (default: active profile or DSWPILOT_PROFILE).",
+        help="指定账号配置名（默认读取当前生效 profile 或环境变量 DSWPILOT_PROFILE）",
     )
-    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="命令")
 
     # init / login
     p_init = sub.add_parser(
         "init",
         aliases=["login"],
-        help="Configure Alibaba Cloud credentials, region, and workspace interactively",
+        help="交互式配置阿里云 AccessKey、地域与 PAI 工作空间",
     )
-    p_init.add_argument("--region", default=None, help="Region ID (e.g. cn-beijing)")
-    p_init.add_argument("--workspace", default=None, help="PAI Workspace ID (optional)")
-    p_init.add_argument("--proxy", default=None, help="Optional HTTP(S) proxy URL for OpenAPI")
+    p_init.add_argument("--region", default=None, help="直接指定地域 ID（如 cn-beijing）")
+    p_init.add_argument("--workspace", default=None, help="直接指定 PAI 工作空间 ID（可选）")
+    p_init.add_argument("--proxy", default=None, help="可选：调用阿里云 OpenAPI 时使用的 HTTP(S) 代理")
 
-    # connect (flagship interactive wizard)
+    # connect
     p_conn = sub.add_parser(
         "connect",
-        help="Guided setup: account -> instance -> SSH keypair -> remote public key -> ~/.ssh/config",
+        help="一站式引导向导：输账号 → 选实例 → 选/建公私钥 → 远端填公钥 → 加入 ~/.ssh/config",
     )
-    p_conn.add_argument("target", nargs="?", default=None, help="Optional instance name or InstanceId")
-    p_conn.add_argument("--reauth", action="store_true", help="Re-enter Alibaba Cloud credentials first")
-    p_conn.add_argument("--all", action="store_true", help="Include all visible instances in workspace")
-    p_conn.add_argument("-i", "--identity", default=None, help="Use a specific local SSH private key")
-    p_conn.add_argument("--alias", default=None, help="Preferred ~/.ssh/config Host alias")
+    p_conn.add_argument("target", nargs="?", default=None, help="可选：直接指定实例名或 InstanceId")
+    p_conn.add_argument("--reauth", action="store_true", help="强制重新输入阿里云账号凭据")
+    p_conn.add_argument("--all", action="store_true", help="列出工作空间内全部可见实例（含他人创建）")
+    p_conn.add_argument("-i", "--identity", default=None, help="指定已有本地 SSH 私钥路径")
+    p_conn.add_argument("--alias", default=None, help="指定写入 ~/.ssh/config 的 Host 别名")
     p_conn.add_argument(
         "--no-ssh",
         action="store_true",
-        help="Finish configuration without launching an interactive SSH session at the end",
+        help="完成配置后不立即进入交互式 SSH 终端",
     )
 
     # ls
-    p_ls = sub.add_parser("ls", aliases=["list"], help="List your DSW instances and queue status")
-    p_ls.add_argument("--all", action="store_true", help="Show all visible instances in workspace")
-    p_ls.add_argument("--json", action="store_true", help="Output JSON")
+    p_ls = sub.add_parser("ls", aliases=["list"], help="列出名下全部 DSW 实例、规格与排队状态")
+    p_ls.add_argument("--all", action="store_true", help="显示工作空间内全部可见实例")
+    p_ls.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # status
-    p_status = sub.add_parser("status", help="Inspect a single instance")
-    p_status.add_argument("target", help="Instance name or InstanceId")
-    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_status = sub.add_parser("status", help="查看单台实例详细状态")
+    p_status.add_argument("target", help="实例名或 InstanceId")
+    p_status.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # events
-    p_ev = sub.add_parser("events", help="View recent system events for an instance")
-    p_ev.add_argument("target", help="Instance name or InstanceId")
-    p_ev.add_argument("-n", "--limit", type=int, default=20, help="Number of events (default 20)")
+    p_ev = sub.add_parser("events", help="查看实例最近系统事件（排查排队或启动失败原因）")
+    p_ev.add_argument("target", help="实例名或 InstanceId")
+    p_ev.add_argument("-n", "--limit", type=int, default=20, help="返回最近 N 条事件（默认 20）")
 
     # start
-    p_start = sub.add_parser("start", help="Start a stopped/failed instance (idempotent)")
-    p_start.add_argument("target", help="Instance name or InstanceId")
+    p_start = sub.add_parser("start", help="单次启动实例（幂等，运行中/排队中不重复提交）")
+    p_start.add_argument("target", help="实例名或 InstanceId")
 
     # stop
-    p_stop = sub.add_parser("stop", help="Stop a running or queuing instance (with confirmation)")
-    p_stop.add_argument("target", help="Instance name or InstanceId")
-    p_stop.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
+    p_stop = sub.add_parser("stop", help="停止运行中或排队中的实例（默认二次确认）")
+    p_stop.add_argument("target", help="实例名或 InstanceId")
+    p_stop.add_argument("--yes", action="store_true", help="跳过交互确认直接停止")
 
     # ssh
-    p_ssh = sub.add_parser("ssh", help="Connect directly to a Running instance via proxyclient")
-    p_ssh.add_argument("target", help="Instance name or InstanceId")
-    p_ssh.add_argument("-i", "--identity", default=None, help="SSH private key path")
-    p_ssh.add_argument("--user", default="root", help="Remote SSH user (default: root)")
-    p_ssh.add_argument("--all", action="store_true", help="Allow connecting to shared workspace instances")
+    p_ssh = sub.add_parser("ssh", help="无需配置 ~/.ssh/config 直接通过 proxyclient SSH 登录")
+    p_ssh.add_argument("target", help="实例名或 InstanceId")
+    p_ssh.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    p_ssh.add_argument("--user", default="root", help="远端登录用户名（默认 root）")
+    p_ssh.add_argument("--all", action="store_true", help="允许连接工作空间内共享实例")
     p_ssh.add_argument(
         "remote_cmd",
         nargs="*",
-        help="Optional remote command (use `--` before commands containing flags)",
+        help="可选远端执行命令（若命令含选项，请先写 `--` 再接命令）",
     )
 
     # queue / q
     p_q = sub.add_parser(
         "queue",
         aliases=["q"],
-        help="Unattended background auto-queuing until Running (shorthand: dswpilot q <target>)",
+        help="无人值守后台持续自动排队直至 Running（简写: dswpilot q <实例名>）",
     )
-    qsub = p_q.add_subparsers(dest="qaction", required=True, metavar="action")
+    qsub = p_q.add_subparsers(dest="qaction", required=True, metavar="操作")
 
-    q_start = qsub.add_parser("start", help="Start background auto-queue worker")
-    q_start.add_argument("target", help="Instance name or InstanceId")
-    q_start.add_argument("--interval", type=int, default=60, help="Poll interval seconds (>=15, default 60)")
-    q_start.add_argument("--max-hours", type=float, default=0.0, help="Max queue hours (0 = unlimited)")
-    q_start.add_argument("--webhook", action="store_true", help="Send webhook on Running/failure/timeout")
-    q_start.add_argument("--webhook-url", default=None, help="Explicit webhook URL (or use DSWPILOT_WEBHOOK_URL)")
-    q_start.add_argument("--on-ready", default=None, help="Optional remote command to run over SSH once Running")
-    q_start.add_argument("--fg", action="store_true", help="Run in foreground instead of background daemon")
+    q_start = qsub.add_parser("start", help="开启后台持续自动排队")
+    q_start.add_argument("target", help="实例名或 InstanceId")
+    q_start.add_argument("--interval", type=int, default=60, help="轮询间隔秒数（>=15，默认 60）")
+    q_start.add_argument("--max-hours", type=float, default=0.0, help="最大排队小时数（0 表示不限）")
+    q_start.add_argument("--webhook", action="store_true", help="就绪/失败/超时时发送 Webhook 通知")
+    q_start.add_argument(
+        "--webhook-url", default=None, help="指定 Webhook 地址（也可设置环境变量 DSWPILOT_WEBHOOK_URL）"
+    )
+    q_start.add_argument("--on-ready", default=None, help="可选：实例 Running 后通过 SSH 在远端执行的命令")
+    q_start.add_argument("--fg", action="store_true", help="在前台直接运行（不转入后台守护进程）")
 
-    q_ls = qsub.add_parser("ls", aliases=["list", "status"], help="Show queue worker status")
-    q_ls.add_argument("target", nargs="?", help="Optional instance name or InstanceId")
+    q_ls = qsub.add_parser("ls", aliases=["list", "status"], help="查看后台排队任务状态")
+    q_ls.add_argument("target", nargs="?", help="可选：指定实例名或 InstanceId")
 
-    q_logs = qsub.add_parser("logs", help="View queue worker logs")
-    q_logs.add_argument("target", help="Instance name or InstanceId")
-    q_logs.add_argument("-n", "--lines", type=int, default=50, help="Tail last N lines (default 50)")
-    q_logs.add_argument("-f", "--follow", action="store_true", help="Follow log output")
+    q_logs = qsub.add_parser("logs", help="查看排队日志")
+    q_logs.add_argument("target", help="实例名或 InstanceId")
+    q_logs.add_argument("-n", "--lines", type=int, default=50, help="查看最后 N 行（默认 50）")
+    q_logs.add_argument("-f", "--follow", action="store_true", help="实时跟踪日志输出")
 
     q_cancel = qsub.add_parser(
-        "cancel", aliases=["stop"], help="Stop background queue worker (never stops the instance)"
+        "cancel", aliases=["stop"], help="取消后台自动排队进程（绝不会停止实例本身）"
     )
-    q_cancel.add_argument("target", help="Instance name or InstanceId")
+    q_cancel.add_argument("target", help="实例名或 InstanceId")
 
     q_worker = qsub.add_parser("_worker", help=argparse.SUPPRESS)
     q_worker.add_argument("--instance-id", required=True)
@@ -226,34 +248,45 @@ def build_parser() -> argparse.ArgumentParser:
     q_worker.add_argument("--on-ready", default=None)
 
     # ssh-config
-    p_sc = sub.add_parser("ssh-config", help="Manage dswpilot entries in ~/.ssh/config")
-    scsub = p_sc.add_subparsers(dest="scaction", required=True, metavar="action")
-    scsub.add_parser("list", aliases=["ls"], help="List dswpilot-managed Host entries")
+    p_sc = sub.add_parser("ssh-config", help="管理 ~/.ssh/config 中由 dswpilot 托管的条目")
+    scsub = p_sc.add_subparsers(dest="scaction", required=True, metavar="操作")
+    scsub.add_parser("list", aliases=["ls"], help="查看所有托管 Host 列表")
 
-    sc_add = scsub.add_parser("add", help="Add or update a Host entry for a DSW instance")
-    sc_add.add_argument("target", help="Instance name or InstanceId")
-    sc_add.add_argument("--alias", default=None, help="Custom Host alias")
-    sc_add.add_argument("-i", "--identity", default=None, help="SSH private key path")
-    sc_add.add_argument("--user", default="root", help="SSH user (default: root)")
-    sc_add.add_argument("--all", action="store_true", help="Allow shared workspace instances")
+    sc_add = scsub.add_parser("add", help="添加或更新指定实例的 Host 条目")
+    sc_add.add_argument("target", help="实例名或 InstanceId")
+    sc_add.add_argument("--alias", default=None, help="自定义 SSH 别名")
+    sc_add.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    sc_add.add_argument("--user", default="root", help="SSH 用户名（默认 root）")
+    sc_add.add_argument("--all", action="store_true", help="允许添加工作空间内共享实例")
 
-    sc_rm = scsub.add_parser("remove", aliases=["rm"], help="Remove a dswpilot-managed Host entry")
-    sc_rm.add_argument("alias", help="Managed Host alias to remove")
+    sc_rm = scsub.add_parser("remove", aliases=["rm"], help="移除指定托管 Host（不碰手写配置）")
+    sc_rm.add_argument("alias", help="要移除的托管别名")
 
     # proxyclient
-    p_pc = sub.add_parser("proxyclient", help="Check or install Aliyun PAI-DSW proxyclient")
-    pcsub = p_pc.add_subparsers(dest="pcaction", required=True, metavar="action")
-    pcsub.add_parser("status", help="Show detected proxyclient path and version")
-    pc_inst = pcsub.add_parser("install", help="Install proxyclient from a local path or HTTPS URL")
-    pc_inst.add_argument("source", help="Local binary path or direct HTTPS download URL")
+    p_pc = sub.add_parser("proxyclient", help="检测或安装阿里云 PAI-DSW 官方 proxyclient")
+    pcsub = p_pc.add_subparsers(dest="pcaction", required=True, metavar="操作")
+    pcsub.add_parser("status", help="查看当前检测到的 proxyclient 路径与版本")
+    pc_inst = pcsub.add_parser("install", help="从本地文件路径或 HTTPS 链接安装 proxyclient")
+    pc_inst.add_argument("source", help="本地二进制文件路径或 HTTPS 下载直链")
 
     # profiles
-    sub.add_parser("profiles", help="List saved profiles")
+    sub.add_parser("profiles", help="列出全部已保存的账号配置")
 
     # doctor
-    sub.add_parser("doctor", help="Diagnose local environment, credentials, proxyclient, and connectivity")
+    sub.add_parser("doctor", help="环境体检：检查 Python、SSH、proxyclient、凭据权限与网络连通")
 
     return parser
+
+
+def _print_accesskey_guide() -> None:
+    print(
+        "\n  如何获取阿里云 AccessKey（AK / SK）：\n"
+        f"    1. 打开阿里云控制台：{AK_CONSOLE_URL}\n"
+        "       （或登录阿里云后点击右上角头像 →「AccessKey 管理」）\n"
+        "    2. 建议使用 RAM 子账号的 AK/SK；若使用子账号，需主账号授予\n"
+        "       paidsw:GetToken、paidsw:ListInstances 等权限（最小策略见 README）。\n"
+        "    3. AccessKey Secret 仅在创建时显示一次；下面输入时终端会自动隐藏不回显。\n"
+    )
 
 
 def _interactive_login(
@@ -264,7 +297,7 @@ def _interactive_login(
     proxy_arg: str | None = None,
 ) -> ProfileConfig:
     if not ui.is_interactive():
-        raise ConfigError("Interactive terminal required for `dswpilot init`.")
+        raise ConfigError("请在交互式终端中运行 `dswpilot init` 配置账号。")
 
     name = profile_name or DEFAULT_PROFILE
     existing: ProfileConfig | None = None
@@ -274,23 +307,24 @@ def _interactive_login(
         except DswPilotError:
             existing = None
 
-    ui.heading(f"Alibaba Cloud Account Setup (profile: {name})")
+    ui.heading(f"第一步：配置阿里云账号（配置名: {name}）")
     if existing:
         ui.info(
-            f"Existing profile found: region={existing.region}, "
-            f"AK={mask_access_key(existing.access_key_id)}, "
-            f"workspace={existing.workspace_id or '(all)'}"
+            f"检测到已有配置：地域={existing.region}，AK={mask_access_key(existing.access_key_id)}，"
+            f"工作空间={existing.workspace_id or '全部'}"
         )
 
-    ak = ui.prompt_secret("AccessKey ID (hidden)")
-    sk = ui.prompt_secret("AccessKey Secret (hidden)")
-    sts = ui.prompt_secret("STS Token (optional, press Enter to skip)", allow_empty=True)
+    _print_accesskey_guide()
+
+    ak = ui.prompt_secret("请输入 AccessKey ID（输入不回显）")
+    sk = ui.prompt_secret("请输入 AccessKey Secret（输入不回显）")
+    sts = ui.prompt_secret("请输入 STS Token（主账号或普通 RAM 子账号直接回车跳过）", allow_empty=True)
 
     if region_arg:
         region = region_arg.strip()
     else:
-        print("\nSelect PAI-DSW region:")
-        labels = [f"{code}  ({desc})" for code, desc in COMMON_REGIONS]
+        print("\n请选择你的 PAI-DSW 实例所在地域：")
+        labels = [f"{code}  （{desc}）" for code, desc in COMMON_REGIONS]
         default_idx = 0
         if existing:
             for i, (code, _) in enumerate(COMMON_REGIONS):
@@ -298,13 +332,13 @@ def _interactive_login(
                     default_idx = i
                     break
         idx, _ = ui.prompt_choice(
-            "Region",
+            "选择地域",
             labels,
             default_index=default_idx,
-            allow_custom="Enter another region ID manually",
+            allow_custom="手动输入其他地域 ID",
         )
         if idx == -1:
-            region = ui.prompt_text("Custom Region ID", default=existing.region if existing else "cn-beijing")
+            region = ui.prompt_text("请输入地域 ID", default=existing.region if existing else "cn-beijing")
         else:
             region = COMMON_REGIONS[idx][0]
 
@@ -322,22 +356,22 @@ def _interactive_login(
     )
     client = DswApiClient(temp_profile)
 
-    ui.info("Verifying credentials via Alibaba Cloud STS GetCallerIdentity...")
+    ui.info("正在通过阿里云 STS GetCallerIdentity 校验账号身份...")
     ident = client.get_caller_identity()
-    ui.ok(f"Authenticated: type={ident.identity_type or 'Account'}, user_id={ident.user_id}")
+    ui.ok(f"身份校验通过：类型={ident.identity_type or 'Account'}，UserId={ident.user_id}")
 
     ws_id = (workspace_arg or "").strip()
     ws_name = ""
     if not ws_id:
-        ui.info(f"Discovering PAI workspaces in {region}...")
+        ui.info(f"正在查询地域 {region} 下可见的 PAI 工作空间...")
         try:
             workspaces = client.list_workspaces()
         except DswPilotError as exc:
-            ui.warn(f"Could not auto-list workspaces ({exc}); enter WorkspaceId manually or leave blank.")
+            ui.warn(f"自动查询工作空间失败（{exc}），你可以手动输入 WorkspaceId 或直接回车查询全部。")
             workspaces = []
 
         if workspaces:
-            print("\nSelect default PAI workspace:")
+            print("\n请选择默认 PAI 工作空间：")
             labels = [w.label for w in workspaces]
             default_ws_idx = 0
             if existing and existing.workspace_id:
@@ -346,19 +380,19 @@ def _interactive_login(
                         default_ws_idx = i
                         break
             idx, _ = ui.prompt_choice(
-                "Workspace",
+                "选择工作空间",
                 labels,
                 default_index=default_ws_idx,
-                allow_custom="Enter WorkspaceId manually (or leave blank for all workspaces)",
+                allow_custom="手动输入 WorkspaceId（或留空以查询全部工作空间）",
             )
             if idx == -1:
-                ws_id = ui.prompt_text("WorkspaceId (optional)", allow_empty=True)
+                ws_id = ui.prompt_text("WorkspaceId（可选，留空按回车）", allow_empty=True)
             else:
                 ws_id = workspaces[idx].workspace_id
                 ws_name = workspaces[idx].display_name or workspaces[idx].workspace_name
         else:
             ws_id = ui.prompt_text(
-                "WorkspaceId (press Enter to search across all workspaces)",
+                "请输入 WorkspaceId（可在 PAI 控制台工作空间列表查看，直接回车则查询全部）",
                 default=existing.workspace_id if existing else "",
                 allow_empty=True,
             )
@@ -376,41 +410,42 @@ def _interactive_login(
         proxyclient_path=existing.proxyclient_path if existing else "",
     )
     cfg_path, cred_path = save_profile(final_profile, set_current=True)
-    ui.ok(f"Saved profile {name!r} to {cfg_path} (0600)")
-    ui.ok(f"Synced proxyclient credentials to {cred_path} (0600)")
+    ui.ok(f"已保存账号配置 {name!r} 至 {cfg_path}（权限 0600）")
+    ui.ok(f"已自动同步 proxyclient 凭据至 {cred_path}（权限 0600）")
     return final_profile
 
 
 def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
     pc = find_proxyclient(profile.proxyclient_path or None)
     if pc:
-        ver = get_proxyclient_version(pc) or "unknown"
-        ui.ok(f"Found proxyclient: {pc} ({ver})")
+        ver = get_proxyclient_version(pc) or "未知版本"
+        ui.ok(f"已检测到 proxyclient：{pc}（{ver}）")
         return pc
 
-    ui.heading("Install Aliyun PAI-DSW proxyclient")
-    ui.warn(f"proxyclient binary not found on this machine ({current_platform_label()}).")
+    ui.heading("安装阿里云 PAI-DSW 官方 proxyclient")
+    ui.warn(f"本机尚未找到 proxyclient 可执行文件（当前平台：{current_platform_label()}）。")
     print(
-        "  Download the official binary for your OS/arch from your PAI-DSW console\n"
-        "  (Instance -> Remote Connection -> ProxyClient) or docs:\n"
-        f"    {OFFICIAL_DOC_URL}\n"
+        "\n  如何获取官方 proxyclient：\n"
+        "    1. 打开阿里云 PAI-DSW 控制台，进入任意「运行中」实例\n"
+        "    2. 点击「远程连接」→「ProxyClient」，下载对应当前系统架构的二进制文件\n"
+        f"       官方文档：{OFFICIAL_DOC_URL}\n"
+        "    3. 下载后直接粘贴本地路径（如 ~/Downloads/proxyclient）或 HTTPS 下载直链，\n"
+        f"       dswpilot 会自动校验并安装到 {managed_proxyclient_path()}\n"
     )
     if not ui.is_interactive():
         raise FatalApiError(
-            "proxyclient not found. Install it with `dswpilot proxyclient install <path-or-url>`."
+            "未找到 proxyclient，请先运行 `dswpilot proxyclient install <本地路径或HTTPS链接>`。"
         )
 
     while True:
-        source = ui.prompt_text(
-            "Paste local path to proxyclient binary or direct HTTPS download URL"
-        )
+        source = ui.prompt_text("请粘贴本地 proxyclient 文件路径或 HTTPS 下载链接")
         try:
             dst, ver = install_proxyclient(source, proxy=profile.effective_proxy())
-            ui.ok(f"Installed proxyclient to {dst} ({ver})")
+            ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
             return dst
         except DswPilotError as exc:
             ui.warn(str(exc))
-            if not ui.prompt_confirm("Try another path or URL?", default=True):
+            if not ui.prompt_confirm("是否重新输入其他路径或链接？", default=True):
                 raise
 
 
@@ -421,7 +456,7 @@ def _select_or_create_keypair_interactive(
     if explicit_identity:
         return load_keypair_from_private(Path(explicit_identity))
 
-    ui.heading("Select SSH Keypair")
+    ui.heading("选择或生成 SSH 公私钥")
     discovered = discover_local_keypairs()
     default_idx = 0
     if profile.default_identity_file:
@@ -434,26 +469,26 @@ def _select_or_create_keypair_interactive(
     if discovered:
         labels = [f"{kp.label}  ({kp.private_key})" for kp in discovered]
         idx, _ = ui.prompt_choice(
-            "SSH keypair",
+            "选择用于免密登录的 SSH 密钥对",
             labels,
             default_index=default_idx,
-            allow_custom="Generate a new ed25519 keypair or enter a custom key path",
+            allow_custom="新建一把 ed25519 密钥对，或手动指定其他私钥路径",
         )
         if idx != -1:
             return discovered[idx]
 
         sub_idx, _ = ui.prompt_choice(
-            "Action",
-            ["Generate a new ed25519 keypair", "Enter an existing private key path"],
+            "请选择操作",
+            ["新建一把 ed25519 密钥对（推荐）", "手动输入已有私钥路径"],
             default_index=0,
         )
         if sub_idx == 1:
-            raw_path = ui.prompt_text("Path to existing private key (with matching .pub)")
+            raw_path = ui.prompt_text("请输入已有私钥路径（同目录需有对应的 .pub 公钥文件）")
             return load_keypair_from_private(Path(raw_path))
     else:
-        ui.info(f"No existing SSH keypairs found in {ssh_dir()}.")
-        if not ui.prompt_confirm("Generate a new ed25519 keypair now?", default=True):
-            raw_path = ui.prompt_text("Path to existing private key (with matching .pub)")
+        ui.info(f"在 {ssh_dir()} 下未发现已有 SSH 密钥对。")
+        if not ui.prompt_confirm("是否现在生成一把新的 ed25519 密钥对？", default=True):
+            raw_path = ui.prompt_text("请输入已有私钥路径（同目录需有对应的 .pub 公钥文件）")
             return load_keypair_from_private(Path(raw_path))
 
     default_key_path = ssh_dir() / "id_ed25519_dswpilot"
@@ -462,10 +497,10 @@ def _select_or_create_keypair_interactive(
         default_key_path = ssh_dir() / f"id_ed25519_dswpilot_{suffix}"
         suffix += 1
 
-    key_path_str = ui.prompt_text("Save new private key to", default=str(default_key_path))
-    comment = ui.prompt_text("Key comment", default=f"dswpilot-{profile.name}")
+    key_path_str = ui.prompt_text("新私钥保存路径", default=str(default_key_path))
+    comment = ui.prompt_text("公钥备注（comment）", default=f"dswpilot-{profile.name}")
     kp = generate_ed25519_keypair(Path(key_path_str), comment=comment)
-    ui.ok(f"Generated ed25519 keypair: {kp.private_key}")
+    ui.ok(f"已生成 ed25519 密钥对：{kp.private_key}（权限 0600）")
     return kp
 
 
@@ -481,8 +516,8 @@ def _provision_remote_key_interactive(
     iid = str(instance_info["InstanceId"])
     name = str(instance_info.get("InstanceName") or iid)
 
-    ui.heading(f"Remote Public Key Verification ({name})")
-    ui.info("Testing passwordless SSH with selected key...")
+    ui.heading(f"远端公钥校验与写入（{name}）")
+    ui.info("正在测试所选私钥是否已能免密 SSH 登录远端实例...")
     auth_ok, auth_msg = test_key_auth(
         proxyclient_bin=proxyclient_bin,
         region=profile.region,
@@ -491,11 +526,11 @@ def _provision_remote_key_interactive(
         identity_file=keypair.private_key,
     )
     if auth_ok:
-        ui.ok("Passwordless SSH already works with this keypair.")
+        ui.ok("所选私钥已可直接免密 SSH 登录远端实例！")
         return True
 
-    ui.warn(f"Selected key is not yet accepted by remote instance ({auth_msg}).")
-    if not ui.prompt_confirm("Install this public key onto the remote instance now?", default=True):
+    ui.warn(f"远端实例尚未接受该公钥（{auth_msg}）。")
+    if not ui.prompt_confirm("是否现在把这把公钥写入远端实例？", default=True):
         return False
 
     other_keys = [
@@ -504,20 +539,20 @@ def _provision_remote_key_interactive(
 
     while True:
         methods = [
-            "Push via SSH (use another working local key or remote password)",
-            "Update via Alibaba Cloud PAI-DSW OpenAPI (UpdateInstance)",
-            "Show one-line command to paste into DSW WebTerminal, then verify",
-            "Skip remote key setup for now",
+            "通过已有 SSH 通道自动写入（用另一把可登的旧私钥，或远端密码登录追加）",
+            "通过阿里云 OpenAPI（UpdateInstance）写入公钥（会覆盖控制台原有的单个公钥）",
+            "显示单行命令，手动粘贴到 DSW WebTerminal 后回车自动验收（推荐、无需停机）",
+            "暂时跳过，稍后自行配置",
         ]
-        choice, _ = ui.prompt_choice("Choose provisioning method", methods, default_index=0)
+        choice, _ = ui.prompt_choice("请选择远端写入公钥的方式", methods, default_index=2 if not other_keys else 0)
 
         if choice == 0:
             bootstrap_key: Path | None = None
             interactive_auth = True
             if other_keys:
-                key_opts = [f"Use existing key: {kp.label}" for kp in other_keys]
-                key_opts.append("Use interactive SSH password / ssh-agent")
-                kidx, _ = ui.prompt_choice("Bootstrap SSH auth", key_opts, default_index=0)
+                key_opts = [f"使用本地已有私钥：{kp.label}" for kp in other_keys]
+                key_opts.append("使用交互式密码或 ssh-agent 登录")
+                kidx, _ = ui.prompt_choice("选择当前可用于登录远端的认证方式", key_opts, default_index=0)
                 if kidx < len(other_keys):
                     bootstrap_key = other_keys[kidx].private_key
                     interactive_auth = False
@@ -531,7 +566,7 @@ def _provision_remote_key_interactive(
                 interactive=interactive_auth,
             )
             if ok_flag:
-                ui.ok(msg)
+                ui.ok("远端 ~/.ssh/authorized_keys 已更新，正在复测新私钥免密登录...")
                 retest_ok, retest_msg = test_key_auth(
                     proxyclient_bin=proxyclient_bin,
                     region=profile.region,
@@ -540,31 +575,29 @@ def _provision_remote_key_interactive(
                     identity_file=keypair.private_key,
                 )
                 if retest_ok:
-                    ui.ok("Verified: passwordless SSH now succeeds with the selected key!")
+                    ui.ok("验收通过！现在已可使用所选私钥免密 SSH 登录。")
                     return True
-                ui.warn(f"Key pushed, but verification failed: {retest_msg}")
+                ui.warn(f"公钥已写入，但复测仍未通过：{retest_msg}")
             else:
-                ui.warn(f"SSH key push did not succeed: {msg}")
+                ui.warn(f"SSH 写入未成功：{msg}")
 
         elif choice == 1:
-            ui.warn(
-                "Note: UpdateInstance replaces the console's single SSHPublicKey field on port 22."
-            )
-            if not ui.prompt_confirm("Continue updating SSHPublicKey via OpenAPI?", default=True):
+            ui.warn("注意：UpdateInstance 会覆盖 PAI-DSW 控制台端口 22 上的单个 SSHPublicKey 字段。")
+            if not ui.prompt_confirm("确认通过 OpenAPI 更新公钥？", default=True):
                 continue
-            ui.info("Calling PAI-DSW UpdateInstance to register SSHPublicKey...")
+            ui.info("正在调用 PAI-DSW UpdateInstance 接口...")
             try:
                 client.update_instance_ssh_public_key(
                     iid, keypair.public_key_line, current_info=instance_info
                 )
             except DswPilotError as exc:
-                ui.warn(f"OpenAPI UpdateInstance failed: {exc}")
+                ui.warn(f"OpenAPI UpdateInstance 调用失败：{exc}")
                 ui.info(
-                    "Note: Some PAI-DSW instances only allow API SSHPublicKey updates when Stopped "
-                    "or require extra RAM permissions. You can use the WebTerminal option below without stopping."
+                    "提示：部分 DSW 实例在 Running 状态下不允许通过 API 热改公钥或子账号缺少权限，"
+                    "建议改用选项 [3] 在 WebTerminal 粘贴一行命令（无需停机）。"
                 )
             else:
-                ui.ok("UpdateInstance accepted. Re-testing SSH...")
+                ui.ok("UpdateInstance 已受理，正在复测免密 SSH...")
                 time.sleep(2)
                 retest_ok, retest_msg = test_key_auth(
                     proxyclient_bin=proxyclient_bin,
@@ -574,15 +607,19 @@ def _provision_remote_key_interactive(
                     identity_file=keypair.private_key,
                 )
                 if retest_ok:
-                    ui.ok("Verified: passwordless SSH now succeeds!")
+                    ui.ok("验收通过！现在已可免密 SSH 登录。")
                     return True
-                ui.warn(f"SSH not ready yet ({retest_msg}); API updates may take effect on next restart.")
+                ui.warn(f"暂未生效（{retest_msg}）；部分实例通过 API 更新公钥后需重启生效。")
 
         elif choice == 2:
             cmd = build_webterminal_paste_command(keypair.public_key_line)
-            print("\n  Run this one-liner inside the DSW instance WebTerminal:\n")
-            print(f"    {cmd}\n")
-            input("  Press Enter after running it in WebTerminal to verify SSH... ")
+            print(
+                "\n  请按以下步骤在远端实例写入公钥：\n"
+                "    1. 打开阿里云 PAI-DSW 控制台，找到目标实例并点击「打开」进入 WebIDE\n"
+                "    2. 打开终端（Terminal），完整复制并运行下面这一行命令：\n\n"
+                f"    {cmd}\n"
+            )
+            input("  在 WebTerminal 执行完毕后，回到这里按回车键自动验收... ")
             retest_ok, retest_msg = test_key_auth(
                 proxyclient_bin=proxyclient_bin,
                 region=profile.region,
@@ -591,9 +628,9 @@ def _provision_remote_key_interactive(
                 identity_file=keypair.private_key,
             )
             if retest_ok:
-                ui.ok("Verified: passwordless SSH now succeeds!")
+                ui.ok("验收通过！现在已可使用所选私钥免密 SSH 登录。")
                 return True
-            ui.warn(f"Verification still failing: {retest_msg}")
+            ui.warn(f"验收暂未通过：{retest_msg}（请确认命令已在目标实例终端执行成功）")
 
         else:
             return False
@@ -612,7 +649,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_connect(args: argparse.Namespace) -> int:
     if not ui.is_interactive():
         raise DswPilotError(
-            "`dswpilot connect` is an interactive wizard. For non-interactive SSH use `dswpilot ssh <target>`."
+            "`dswpilot connect` 为交互式向导；非交互环境请直接使用 `dswpilot ssh <实例名>`。"
         )
 
     if args.reauth or not config_exists():
@@ -627,11 +664,11 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 raise
         else:
             ui.info(
-                f"Using profile {profile.name!r} "
-                f"(region={profile.region}, AK={mask_access_key(profile.access_key_id)}, "
-                f"workspace={profile.workspace_id or 'all'})"
+                f"当前使用配置 {profile.name!r}"
+                f"（地域={profile.region}，AK={mask_access_key(profile.access_key_id)}，"
+                f"工作空间={profile.workspace_id or '全部'}）"
             )
-            if ui.prompt_confirm("Switch or re-enter Alibaba Cloud account?", default=False):
+            if ui.prompt_confirm("是否切换或重新输入阿里云账号？", default=False):
                 profile = _interactive_login(profile_name=args.profile)
 
     cred_path = sync_proxyclient_credentials(profile)
@@ -643,12 +680,11 @@ def cmd_connect(args: argparse.Namespace) -> int:
     if args.target:
         _, info = client.resolve_instance(args.target, owner_uid=uid, allow_shared=args.all)
     else:
-        ui.heading("Select DSW Instance")
+        ui.heading("选择目标 PAI-DSW 实例")
         rows, _ = client.list_instances(all_visible=args.all, owner_uid=uid)
         if not rows:
             raise FatalApiError(
-                "No DSW instances found in this workspace. "
-                "Check your region/workspace (`dswpilot init`) or try `--all`."
+                "当前工作空间下未找到 DSW 实例。可运行 `dswpilot init` 核对地域/工作空间，或加 `--all` 查看共享实例。"
             )
         labels = [
             f"{str(r.get('InstanceName') or '-'):<18}  "
@@ -657,12 +693,11 @@ def cmd_connect(args: argparse.Namespace) -> int:
             f"{str(r.get('InstanceId') or '')}"
             for r in rows
         ]
-        # Default to first Running instance if available.
         default_idx = next(
             (i for i, r in enumerate(rows) if r.get("Status") == "Running"),
             0,
         )
-        idx, _ = ui.prompt_choice("Target instance", labels, default_index=default_idx)
+        idx, _ = ui.prompt_choice("请选择目标实例", labels, default_index=default_idx)
         chosen_id = str(rows[idx]["InstanceId"])
         info = client.get_instance_verified(chosen_id, uid, enforce_owner=not args.all)
 
@@ -671,23 +706,21 @@ def cmd_connect(args: argparse.Namespace) -> int:
     status = str(info.get("Status") or "")
 
     if status != "Running":
-        ui.warn(f"Instance {name} ({iid}) is currently {status}, not Running.")
+        ui.warn(f"实例 {name}（{iid}）当前状态为 {status}，尚未 Running。")
         if status in STOPPED_STATES:
             action_idx, _ = ui.prompt_choice(
-                "How would you like to proceed?",
+                "希望如何处理该实例？",
                 [
-                    "Start background auto-queue until Running (recommended for busy GPUs)",
-                    "Submit a single StartInstance request now",
-                    "Continue configuring SSH keys & ~/.ssh/config anyway (skip live test)",
+                    "开启后台持续自动排队，直到 Running（GPU 紧张时推荐）",
+                    "立即发起单次启动（StartInstance）",
+                    "先继续配置 SSH 密钥与 ~/.ssh/config（跳过实时连通测试）",
                 ],
                 default_index=0,
             )
             if action_idx == 0:
                 existing_q = read_queue_state(iid)
                 if existing_q and existing_q.get("alive"):
-                    ui.info(
-                        f"{name} already has an active background queue worker ({format_queue_cell(existing_q)})."
-                    )
+                    ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
                 else:
                     pid = spawn_background_worker(
                         profile_name=profile.name,
@@ -700,19 +733,18 @@ def cmd_connect(args: argparse.Namespace) -> int:
                         webhook_url=None,
                         on_ready=None,
                     )
-                    ui.ok(f"Started background auto-queue for {name} (pid={pid}).")
-                ui.info(f"Track logs: dswpilot q logs {name} -f")
-                if not ui.prompt_confirm("Pre-configure SSH key & ~/.ssh/config now?", default=True):
+                    ui.ok(f"已开启后台自动排队：{name}（pid={pid}）")
+                ui.info(f"查看实时日志：dswpilot q logs {name} -f")
+                if not ui.prompt_confirm("是否顺便提前配好 SSH 密钥与 ~/.ssh/config？", default=True):
                     return 0
             elif action_idx == 1:
                 client.start_instance(iid)
-                ui.ok("StartInstance accepted.")
-                if not ui.prompt_confirm("Pre-configure SSH key & ~/.ssh/config now?", default=True):
+                ui.ok("StartInstance 启动请求已受理。")
+                if not ui.prompt_confirm("是否顺便提前配好 SSH 密钥与 ~/.ssh/config？", default=True):
                     return 0
 
     keypair = _select_or_create_keypair_interactive(profile, explicit_identity=args.identity)
 
-    # Persist discovered proxyclient path and preferred key in profile for smooth reuse.
     updated_profile = ProfileConfig(
         name=profile.name,
         region=profile.region,
@@ -738,17 +770,17 @@ def cmd_connect(args: argparse.Namespace) -> int:
             keypair=keypair,
         )
     else:
-        ui.info("Instance is not Running yet; skipping live SSH key check.")
+        ui.info("实例尚未处于 Running 状态，已跳过实时免密校验。")
         cmd = build_webterminal_paste_command(keypair.public_key_line)
-        print(f"\n  Once {name} is Running, if needed, run this in WebTerminal:\n    {cmd}\n")
+        print(f"\n  待 {name} 进入 Running 后，如尚未写入公钥，可在 WebTerminal 执行：\n    {cmd}\n")
 
-    ui.heading("SSH Config Integration (~/.ssh/config)")
+    ui.heading("写入 ~/.ssh/config（可选）")
     chosen_alias: str | None = None
-    if ui.prompt_confirm(f"Add {name} ({iid}) to {ssh_config_file()}?", default=True):
+    if ui.prompt_confirm(f"是否将 {name}（{iid}）添加到 {ssh_config_file()}？", default=True):
         default_alias = args.alias or suggest_alias(name, iid)
         while True:
             raw_alias = ui.prompt_text(
-                "SSH Host alias (lowercase recommended)", default=default_alias
+                "请输入 SSH 别名（建议全小写，避免区分大小写踩坑）", default=default_alias
             )
             try:
                 candidate = validate_alias(raw_alias)
@@ -757,11 +789,11 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 continue
             if has_unmanaged_host(candidate):
                 ui.warn(
-                    f"An unmanaged `Host {candidate}` entry already exists in {ssh_config_file()}. "
-                    "OpenSSH uses first-match-wins, so an appended entry with the same alias would be shadowed."
+                    f"{ssh_config_file()} 中已存在非托管的 `Host {candidate}`。"
+                    "OpenSSH 按首次匹配生效，末尾追加同名别名会被前面的配置遮蔽。"
                 )
                 if not ui.prompt_confirm(
-                    f"Use alias {candidate!r} anyway? (Choose 'n' to pick a distinct alias)",
+                    f"仍要使用别名 {candidate!r} 吗？（选 n 可另起别名）",
                     default=False,
                 ):
                     default_alias = f"{candidate}-dsw"
@@ -779,15 +811,16 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 identity_file=keypair.private_key,
             )
         )
-        ui.ok(f"{action.capitalize()} `Host {chosen_alias}` in {ssh_config_file()} (0600)")
+        verb = "新增" if action == "created" else "更新"
+        ui.ok(f"已在 {ssh_config_file()} 中{verb} `Host {chosen_alias}`（权限 0600）")
         if backup:
-            ui.info(f"Previous config backed up to {backup}")
-        print(f"\n  Connect anytime with:\n    ssh {chosen_alias}\n")
+            ui.info(f"原配置已自动备份至 {backup}")
+        print(f"\n  以后随时可直接连接：\n    ssh {chosen_alias}\n")
 
     if (
         status == "Running"
         and not args.no_ssh
-        and ui.prompt_confirm(f"Open an SSH session to {name} now?", default=verified)
+        and ui.prompt_confirm(f"是否现在直接打开 {name} 的 SSH 终端？", default=verified)
     ):
         argv = (
             ["ssh", chosen_alias]
@@ -831,11 +864,11 @@ def cmd_ls(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    scope = "all visible" if args.all else "owned by me"
-    ws_label = profile.workspace_id or "all workspaces"
-    print(f"{profile.region} · workspace={ws_label} · {scope} · {total} total\n")
+    scope = "全部可见" if args.all else "本人创建"
+    ws_label = profile.workspace_id or "全部工作空间"
+    print(f"{profile.region} · 工作空间={ws_label} · {scope} · 共 {total} 台\n")
     if not rows:
-        print("  (no instances)")
+        print("  （无实例）")
         return 0
     table_rows = [
         [
@@ -881,14 +914,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
 
     print(f"{name}  {status}  ({iid})")
-    print(f"  spec      {describe_instance_spec(info)}")
-    print(f"  region    {profile.region}  workspace={info.get('WorkspaceId')}")
+    print(f"  规格      {describe_instance_spec(info)}")
+    print(f"  地域      {profile.region}  工作空间={info.get('WorkspaceId')}")
     if info.get("ReasonCode") or info.get("ReasonMessage"):
-        print(f"  reason    {info.get('ReasonCode') or ''} {info.get('ReasonMessage') or ''}".strip())
+        print(f"  原因      {info.get('ReasonCode') or ''} {info.get('ReasonMessage') or ''}".strip())
     if qstate:
-        print(f"  queue     {format_queue_cell(qstate)}")
+        print(f"  后台排队  {format_queue_cell(qstate)}")
         if qstate.get("note"):
-            print(f"  note      {qstate['note']}")
+            print(f"  最近记录  {qstate['note']}")
     return 0
 
 
@@ -899,9 +932,9 @@ def cmd_events(args: argparse.Namespace) -> int:
     iid = str(info["InstanceId"])
     name = str(info.get("InstanceName") or iid)
     events = client.get_instance_events(iid, max_events=max(1, args.limit))
-    print(f"{name} ({iid}) — recent {len(events)} event(s):")
+    print(f"{name}（{iid}）— 最近 {len(events)} 条系统事件：")
     if not events:
-        print("  (no events)")
+        print("  （暂无事件）")
         return 0
     for ev in events:
         print(f"  - {ev}")
@@ -912,7 +945,7 @@ def _exec_binary(binary: str, argv: list[str]) -> None:
     try:
         os.execvp(binary, argv)
     except FileNotFoundError as exc:
-        raise DswPilotError(f"Required command not found in PATH: {binary}") from exc
+        raise DswPilotError(f"PATH 中未找到必需命令：{binary}") from exc
 
 
 def _instance_lock(instance_id: str) -> TextIO:
@@ -932,19 +965,19 @@ def cmd_start(args: argparse.Namespace) -> int:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise FatalApiError(f"Another operation is already running for {name}.") from exc
+            raise FatalApiError(f"{name} 正在处理另一条启停请求。") from exc
 
         info = client.get_instance_verified(iid, uid)
         state = str(info["Status"])
         print(f"{name}  {state}")
         if state in STARTING_STATES | {"Running"}:
-            ui.info("Instance is already starting or running; no duplicate request sent.")
+            ui.info("实例已在启动/排队或运行中，未重复提交。")
             return 0
         if state not in STOPPED_STATES:
-            raise FatalApiError(f"Instance in state {state!r} cannot be started.")
+            raise FatalApiError(f"当前状态 {state!r} 不适合启动。")
 
         client.start_instance(iid)
-        ui.ok("StartInstance accepted.")
+        ui.ok("StartInstance 请求已受理。")
         after = str(client.get_instance_verified(iid, uid)["Status"])
         print(f"{name}  {after}")
     return 0
@@ -960,23 +993,23 @@ def cmd_stop(args: argparse.Namespace) -> int:
     qstate = read_queue_state(iid)
     if qstate and qstate.get("alive"):
         ui.warn(
-            f"{name} has an active auto-queue worker ({format_queue_cell(qstate)}). "
-            "Stopping without cancelling will cause it to re-queue."
+            f"{name} 当前存在后台自动排队任务（{format_queue_cell(qstate)}）。"
+            "若不先取消排队，守护进程会在下一轮自动重新提交启动。"
         )
         if args.yes or (
             ui.is_interactive()
-            and ui.prompt_confirm("Cancel background auto-queue first?", default=True)
+            and ui.prompt_confirm("是否先取消后台自动排队再停止实例？", default=True)
         ):
             cancel_queue_worker(iid)
-            ui.ok("Cancelled background auto-queue worker.")
+            ui.ok("已取消后台自动排队任务。")
         else:
-            raise FatalApiError(f"Run `dswpilot q cancel {name}` before stopping the instance.")
+            raise FatalApiError(f"请先执行 `dswpilot q cancel {name}`，再停止实例。")
 
     with _instance_lock(iid) as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise FatalApiError(f"Another operation is already running for {name}.") from exc
+            raise FatalApiError(f"{name} 正在处理另一条启停请求。") from exc
 
         info = client.get_instance_verified(iid, uid)
         state = str(info["Status"])
@@ -984,21 +1017,21 @@ def cmd_stop(args: argparse.Namespace) -> int:
         if state in {"Stopped", "Stopping"}:
             return 0
         if state not in STOPPABLE_STATES:
-            raise FatalApiError(f"Instance in state {state!r} cannot be stopped.")
+            raise FatalApiError(f"当前状态 {state!r} 不适合停止。")
 
         if not args.yes:
             if not ui.is_interactive():
-                raise FatalApiError("Interactive confirmation required (or pass --yes).")
-            ui.warn("Stopping interrupts running workloads and may discard ephemeral disk data.")
-            typed = input(f"Type instance name {name!r} to confirm stop (Enter to cancel): ").strip()
+                raise FatalApiError("停止操作需要在交互终端确认（或显式传入 --yes）。")
+            ui.warn("停止实例会中断正在运行的任务，临时盘数据可能丢失。")
+            typed = input(f"请输入实例名 {name!r} 确认停止，直接回车取消: ").strip()
             if typed != name:
-                print("Cancelled.")
+                print("已取消。")
                 return 0
             if str(client.get_instance_verified(iid, uid)["Status"]) != state:
-                raise FatalApiError("Instance status changed during confirmation; aborted.")
+                raise FatalApiError("确认期间实例状态发生变化，已中止操作。")
 
         client.stop_instance(iid)
-        ui.ok("StopInstance accepted.")
+        ui.ok("StopInstance 请求已受理。")
         after = str(client.get_instance_verified(iid, uid)["Status"])
         print(f"{name}  {after}")
     return 0
@@ -1009,7 +1042,7 @@ def cmd_ssh(args: argparse.Namespace) -> int:
     pc = find_proxyclient(profile.proxyclient_path or None)
     if not pc:
         raise FatalApiError(
-            "proxyclient binary not found. Run `dswpilot connect` or `dswpilot proxyclient install <path-or-url>`."
+            "未找到 proxyclient 可执行文件。请先运行 `dswpilot connect` 或 `dswpilot proxyclient install <本地路径或HTTPS链接>`。"
         )
     cred_path = sync_proxyclient_credentials(profile)
     client = DswApiClient(profile)
@@ -1018,7 +1051,7 @@ def cmd_ssh(args: argparse.Namespace) -> int:
     name = str(info.get("InstanceName") or iid)
     status = str(info.get("Status") or "")
     if status != "Running":
-        raise FatalApiError(f"{name} ({iid}) is {status}; cannot SSH until Running.")
+        raise FatalApiError(f"{name}（{iid}）当前状态为 {status}，需等待 Running 后才能 SSH 登录。")
 
     key_path: Path | None = None
     if args.identity:
@@ -1066,7 +1099,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
     action = args.qaction
     if action == "start":
         if args.interval < 15:
-            raise FatalApiError("--interval must be at least 15 seconds.")
+            raise FatalApiError("--interval 至少为 15 秒，避免高频请求阿里云 API。")
         profile = load_profile(args.profile)
         client = DswApiClient(profile)
         uid, info = client.resolve_instance(args.target)
@@ -1075,12 +1108,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
         status = str(info.get("Status") or "")
 
         if status == "Running":
-            ui.ok(f"{name} ({iid}) is already Running.")
+            ui.ok(f"{name}（{iid}）已在运行（Running），无需排队。")
             return 0
         existing = read_queue_state(iid)
         if existing and existing.get("alive"):
-            ui.info(f"{name} ({iid}) already has an active queue worker ({format_queue_cell(existing)}).")
-            ui.info(f"Tail logs: dswpilot q logs {name} -f")
+            ui.info(f"{name}（{iid}）已在后台排队中（{format_queue_cell(existing)}）。")
+            ui.info(f"查看实时日志：dswpilot q logs {name} -f")
             return 0
 
         if args.fg:
@@ -1107,10 +1140,10 @@ def cmd_queue(args: argparse.Namespace) -> int:
             webhook_url=args.webhook_url,
             on_ready=args.on_ready,
         )
-        ui.ok(f"Started background auto-queue: {name} ({iid}, pid={pid}, current={status})")
-        ui.info(f"Status: dswpilot q ls {name}")
-        ui.info(f"Logs:   dswpilot q logs {name} -f")
-        ui.info(f"Cancel: dswpilot q cancel {name}")
+        ui.ok(f"已开启后台自动排队：{name}（{iid}，pid={pid}，当前状态={status}）")
+        ui.info(f"查看状态：dswpilot q ls {name}")
+        ui.info(f"实时日志：dswpilot q logs {name} -f")
+        ui.info(f"取消排队：dswpilot q cancel {name}")
         return 0
 
     if action in ("ls", "list", "status"):
@@ -1122,19 +1155,19 @@ def cmd_queue(args: argparse.Namespace) -> int:
             name = str(info.get("InstanceName") or iid)
             st = read_queue_state(iid)
             if not st:
-                print(f"{name} ({iid}): no queue worker record (live status: {info['Status']}).")
+                print(f"{name}（{iid}）：暂无排队任务记录（实例实时状态：{info['Status']}）。")
                 return 0
-            print(f"{name} ({iid}) · live status: {info['Status']}")
-            print(f"  queue     {format_queue_cell(st)} (pid={st.get('pid')})")
-            print(f"  attempts  {st.get('attempts', 0)} · interval={st.get('interval_secs', 60)}s")
+            print(f"{name}（{iid}）· 实例实时状态: {info['Status']}")
+            print(f"  排队状态  {format_queue_cell(st)} (pid={st.get('pid')})")
+            print(f"  尝试次数  {st.get('attempts', 0)} · 轮询间隔={st.get('interval_secs', 60)}s")
             if st.get("note"):
-                print(f"  note      {st['note']}")
-            print(f"  log       {log_path_for(iid)}")
+                print(f"  最近记录  {st['note']}")
+            print(f"  日志文件  {log_path_for(iid)}")
             return 0
 
         states = list_all_queue_states()
         if not states:
-            print("No background queue workers found. Start one with `dswpilot q <instance>`.")
+            print("当前没有任何后台排队任务。可执行 `dswpilot q <实例名>` 开始自动排队。")
             return 0
         ordered = sorted(states.items(), key=lambda kv: not kv[1].get("alive", False))
         table_rows = [
@@ -1154,7 +1187,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
         iid, name = _resolve_target_for_queue_offline(profile, args.target)
         lpath = log_path_for(iid)
         if not lpath.is_file():
-            print(f"No queue log file found for {name} ({iid}) at {lpath}.")
+            print(f"未找到 {name}（{iid}）的排队日志（{lpath}）。")
             return 0
         lines_n = str(max(1, args.lines))
         if args.follow:
@@ -1162,16 +1195,16 @@ def cmd_queue(args: argparse.Namespace) -> int:
         try:
             res = subprocess.run(["tail", "-n", lines_n, str(lpath)], check=False)
         except FileNotFoundError as exc:
-            raise DswPilotError("Required command not found in PATH: tail") from exc
+            raise DswPilotError("PATH 中未找到必需命令：tail") from exc
         return res.returncode
 
     if action in ("cancel", "stop"):
         profile = load_profile(args.profile)
         iid, name = _resolve_target_for_queue_offline(profile, args.target)
         if cancel_queue_worker(iid):
-            ui.ok(f"Cancelled background queue worker for {name} ({iid}); instance was NOT stopped.")
+            ui.ok(f"已取消 {name}（{iid}）的后台自动排队（实例本身未被停止）。")
         else:
-            ui.info(f"No active queue worker for {name} ({iid}).")
+            ui.info(f"{name}（{iid}）当前没有运行中的后台排队任务。")
         return 0
 
     if action == "_worker":
@@ -1188,7 +1221,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             on_ready=args.on_ready,
         )
 
-    raise FatalApiError(f"Unknown queue action: {action}")
+    raise FatalApiError(f"未知的排队操作：{action}")
 
 
 def cmd_ssh_config(args: argparse.Namespace) -> int:
@@ -1196,7 +1229,7 @@ def cmd_ssh_config(args: argparse.Namespace) -> int:
     if action in ("list", "ls"):
         entries = list_managed_hosts()
         if not entries:
-            print(f"No dswpilot-managed entries in {ssh_config_file()}.")
+            print(f"{ssh_config_file()} 中暂无由 dswpilot 托管的条目。")
             return 0
         rows = [
             [e["alias"], e["instance_id"], e["region"], e["identity_file"] or "-"]
@@ -1210,7 +1243,7 @@ def cmd_ssh_config(args: argparse.Namespace) -> int:
         pc = find_proxyclient(profile.proxyclient_path or None)
         if not pc:
             raise FatalApiError(
-                "proxyclient binary not found. Install it first via `dswpilot proxyclient install <path-or-url>`."
+                "未找到 proxyclient，请先运行 `dswpilot proxyclient install <本地路径或HTTPS链接>`。"
             )
         cred_path = sync_proxyclient_credentials(profile)
         client = DswApiClient(profile)
@@ -1220,7 +1253,7 @@ def cmd_ssh_config(args: argparse.Namespace) -> int:
         alias = validate_alias(args.alias or suggest_alias(name, iid))
         if has_unmanaged_host(alias):
             ui.warn(
-                f"An unmanaged `Host {alias}` already exists in {ssh_config_file()} and may shadow this entry."
+                f"{ssh_config_file()} 中已存在非托管的 `Host {alias}`，OpenSSH 首次匹配优先可能会遮蔽新条目。"
             )
         key_path = (
             Path(args.identity).expanduser()
@@ -1242,22 +1275,23 @@ def cmd_ssh_config(args: argparse.Namespace) -> int:
                 user=args.user,
             )
         )
-        ui.ok(f"{op.capitalize()} `Host {alias}` -> {iid} in {ssh_config_file()}")
+        verb = "新增" if op == "created" else "更新"
+        ui.ok(f"已在 {ssh_config_file()} 中{verb} `Host {alias}` -> {iid}")
         if backup:
-            ui.info(f"Backup written to {backup}")
+            ui.info(f"原配置已备份至 {backup}")
         return 0
 
     if action in ("remove", "rm"):
         removed, backup = remove_ssh_host(args.alias)
         if not removed:
-            ui.warn(f"No dswpilot-managed `Host {args.alias}` found in {ssh_config_file()}.")
+            ui.warn(f"{ssh_config_file()} 中未找到由 dswpilot 托管的 `Host {args.alias}`。")
             return 1
-        ui.ok(f"Removed managed `Host {args.alias}` from {ssh_config_file()}")
+        ui.ok(f"已从 {ssh_config_file()} 中移除托管条目 `Host {args.alias}`")
         if backup:
-            ui.info(f"Backup written to {backup}")
+            ui.info(f"原配置已备份至 {backup}")
         return 0
 
-    raise FatalApiError(f"Unknown ssh-config action: {action}")
+    raise FatalApiError(f"未知的 ssh-config 操作：{action}")
 
 
 def cmd_proxyclient(args: argparse.Namespace) -> int:
@@ -1270,14 +1304,13 @@ def cmd_proxyclient(args: argparse.Namespace) -> int:
                 preferred = None
         pc = find_proxyclient(preferred)
         if pc:
-            ver = get_proxyclient_version(pc) or "unknown"
-            ui.ok(f"{pc} ({ver})")
+            ver = get_proxyclient_version(pc) or "未知版本"
+            ui.ok(f"{pc}（{ver}）")
             return 0
         ui.warn(
-            f"proxyclient not found. Managed path is {managed_proxyclient_path()} "
-            f"(platform: {current_platform_label()})."
+            f"未找到 proxyclient。托管安装路径为 {managed_proxyclient_path()}（当前平台：{current_platform_label()}）。"
         )
-        print(f"  Docs: {OFFICIAL_DOC_URL}")
+        print(f"  官方文档：{OFFICIAL_DOC_URL}")
         return 1
 
     if args.pcaction == "install":
@@ -1288,16 +1321,16 @@ def cmd_proxyclient(args: argparse.Namespace) -> int:
             except DswPilotError:
                 proxy = ""
         dst, ver = install_proxyclient(args.source, proxy=proxy)
-        ui.ok(f"Installed proxyclient to {dst} ({ver})")
+        ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
         return 0
 
-    raise FatalApiError(f"Unknown proxyclient action: {args.pcaction}")
+    raise FatalApiError(f"未知的 proxyclient 操作：{args.pcaction}")
 
 
 def cmd_profiles(_args: argparse.Namespace) -> int:
     current, names = list_profiles()
     if not names:
-        print("No profiles configured. Run `dswpilot init`.")
+        print("尚未配置任何账号。请运行 `dswpilot init` 或 `dswpilot connect`。")
         return 0
     for name in names:
         marker = "*" if name == current else " "
@@ -1316,7 +1349,7 @@ def _tcp_probe(host: str, port: int, timeout: float = 4.0) -> tuple[bool, str]:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    ui.heading(f"dswpilot doctor (v{__version__} · {current_platform_label()})")
+    ui.heading(f"dswpilot 环境体检（v{__version__} · {current_platform_label()}）")
     issues = 0
 
     ui.ok(f"Python {sys.version.split()[0]}")
@@ -1325,14 +1358,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if found:
             ui.ok(f"{tool}: {found}")
         else:
-            ui.warn(f"{tool}: not found in PATH")
+            ui.warn(f"未在 PATH 中找到 {tool}")
             issues += 1
 
     active_env_proxies = [v for v in ENV_PROXY_VARS if os.environ.get(v)]
     if active_env_proxies:
         ui.info(
-            f"Ambient proxy env vars detected ({', '.join(active_env_proxies)}). "
-            "dswpilot automatically bypasses them for Aliyun API & proxyclient direct connections."
+            f"检测到环境代理变量（{', '.join(active_env_proxies)}）；"
+            "dswpilot 默认会自动绕过它们，保证直连阿里云网关速度。"
         )
 
     profile: ProfileConfig | None = None
@@ -1341,69 +1374,67 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             verify_secret_file(config_file())
             profile = load_profile(args.profile)
             ui.ok(
-                f"Config OK: profile={profile.name}, region={profile.region}, "
-                f"AK={mask_access_key(profile.access_key_id)}, "
-                f"workspace={profile.workspace_id or '(all)'}"
+                f"账号配置正常：profile={profile.name}，地域={profile.region}，"
+                f"AK={mask_access_key(profile.access_key_id)}，"
+                f"工作空间={profile.workspace_id or '全部'}"
             )
             cred_p = proxyclient_cred_file(profile.name)
             if cred_p.exists():
                 verify_secret_file(cred_p)
-                ui.ok(f"proxyclient credentials OK: {cred_p} (0600)")
+                ui.ok(f"proxyclient 凭据正常：{cred_p}（权限 0600）")
             else:
-                ui.warn(f"proxyclient credentials missing at {cred_p}; run `dswpilot init` or `connect`.")
+                ui.warn(f"缺少 proxyclient 凭据文件（{cred_p}），请运行 `dswpilot init` 或 `connect`。")
                 issues += 1
         except DswPilotError as exc:
-            ui.warn(f"Config issue: {exc}")
+            ui.warn(f"配置异常：{exc}")
             issues += 1
     else:
-        ui.warn(f"Not configured yet ({config_file()} missing). Run `dswpilot init` or `dswpilot connect`.")
+        ui.warn(f"尚未配置账号（未找到 {config_file()}），请先运行 `dswpilot init` 或 `dswpilot connect`。")
         issues += 1
 
     pc = find_proxyclient(profile.proxyclient_path if profile else None)
     if pc:
-        ver = get_proxyclient_version(pc) or "unknown"
-        ui.ok(f"proxyclient: {pc} ({ver})")
+        ver = get_proxyclient_version(pc) or "未知版本"
+        ui.ok(f"proxyclient：{pc}（{ver}）")
     else:
-        ui.warn("proxyclient: not found. Run `dswpilot proxyclient install <path-or-url>`.")
+        ui.warn("未检测到 proxyclient，请运行 `dswpilot proxyclient install <本地路径或HTTPS链接>`。")
         issues += 1
 
     region = profile.region if profile else "cn-beijing"
     for label, host in (
-        ("Alibaba Cloud STS", f"sts.{region}.aliyuncs.com"),
-        ("PAI AIWorkspace", f"aiworkspace.{region}.aliyuncs.com"),
+        ("阿里云 STS", f"sts.{region}.aliyuncs.com"),
+        ("PAI 工作空间 API", f"aiworkspace.{region}.aliyuncs.com"),
         ("PAI-DSW OpenAPI", f"pai-dsw.{region}.aliyuncs.com"),
     ):
         ok_tcp, detail = _tcp_probe(host, 443)
         if ok_tcp:
-            ui.ok(f"Direct TCP {label} ({host}:443): reachable ({detail})")
+            ui.ok(f"直连 {label} ({host}:443)：正常（{detail}）")
         else:
-            ui.warn(f"Direct TCP {label} ({host}:443): failed ({detail})")
+            ui.warn(f"直连 {label} ({host}:443)：失败（{detail}）")
             issues += 1
 
     managed = list_managed_hosts()
-    ui.info(f"Managed ~/.ssh/config entries: {len(managed)} ({ssh_config_file()})")
+    ui.info(f"~/.ssh/config 托管条目数：{len(managed)}（{ssh_config_file()}）")
 
     if profile:
         try:
             ident = DswApiClient(profile).get_caller_identity()
-            ui.ok(f"Live STS auth OK: {ident.identity_type or 'Account'} ({ident.user_id})")
+            ui.ok(f"在线 STS 鉴权通过：{ident.identity_type or 'Account'}（UserId={ident.user_id}）")
         except DswPilotError as exc:
-            ui.warn(f"Live STS auth failed: {exc}")
+            ui.warn(f"在线 STS 鉴权失败：{exc}")
             issues += 1
 
     print()
     if issues == 0:
-        ui.ok("All checks passed.")
+        ui.ok("全部检查通过。")
         return 0
-    ui.warn(f"Completed with {issues} warning(s).")
+    ui.warn(f"体检完成，共发现 {issues} 项需处理。")
     return 1
 
 
 def main(raw_argv: list[str] | None = None) -> int:
     os.umask(0o077)
-    argv = normalize_argv(list(sys.argv[1:] if raw_argv is None else raw_argv))
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parse_cli_argv(list(sys.argv[1:] if raw_argv is None else raw_argv))
 
     try:
         if args.command in ("init", "login"):
@@ -1436,7 +1467,7 @@ def main(raw_argv: list[str] | None = None) -> int:
         ui.err(str(exc))
         return 1
     except (EOFError, KeyboardInterrupt):
-        print("\nInterrupted.", file=sys.stderr)
+        print("\n已中断。", file=sys.stderr)
         return 130
     return 0
 
