@@ -1,32 +1,42 @@
+<div align="center">
+
 # dswpilot
 
-[![CI](https://github.com/imAlpaCat/dswpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/imAlpaCat/dswpilot/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](#installation)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#architecture)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+**Zero-dependency CLI autopilot for Alibaba Cloud PAI-DSW**
 
-[简体中文](README.md) | [English](README.en.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/imAlpaCat/dswpilot/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imAlpaCat/dswpilot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/imAlpaCat/dswpilot?style=flat-square&color=0ea5e9)](https://github.com/imAlpaCat/dswpilot/releases)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)](#installation)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-22c55e?style=flat-square)](#security)
+[![License: MIT](https://img.shields.io/badge/license-MIT-eab308?style=flat-square)](LICENSE)
 
-**Zero-dependency CLI autopilot for Alibaba Cloud PAI-DSW.**
+[Installation](#installation) · [Quick Start](#quick-start) · [Workflows](#workflows) · [tend Integration](#companion-integration-with-tend) · [Commands](#command-reference) · [FAQ](#faq)
 
-Go from a bare Linux/macOS machine to passwordless `ssh` on your PAI-DSW GPU instances (4090 / A100 / H20, etc.) in one guided command — **no Alibaba Cloud CLI, no heavy SDKs, no VPC/NAT gateway, and no jump host required**.
+[简体中文](README.md) | **English**
+
+</div>
 
 <p align="center">
-  <img src="docs/demo.svg" alt="dswpilot CLI preview" width="840"/>
+  <img src="docs/demo.svg" alt="dswpilot CLI terminal preview" width="880"/>
 </p>
 
-> **Supported platforms**: Linux and macOS (Python 3.10+). On Windows, WSL2 is recommended.
+Built purely on the Python 3.10+ standard library and distributed as a single **~62 KiB** executable `.pyz`, `dswpilot` turns a bare Linux/macOS machine into a ready-to-use PAI-DSW control plane — **no `aliyun` CLI, no heavy SDKs, no VPC/NAT/EIP setup, and no jump host**. One `dswpilot connect` walks through credentials, official `proxyclient` download, multi-instance selection, SSH key provisioning, and fenced `~/.ssh/config` management, paired with concurrent GPU inspection, port forwarding, unattended auto-queuing, and [`tend`](https://github.com/imAlpaCat/tend) keep-warm integration.
+
+> [!NOTE]
+> Supports **Linux** and **macOS** (Python 3.10+). On Windows, **WSL2** is recommended.
 
 ---
 
-## Highlights
+## Why `dswpilot`?
 
-- **Guided one-stop `connect` wizard**: Enter Alibaba Cloud credentials once (with built-in console links) -> auto-discover workspaces & instances -> pick an existing SSH keypair or generate a fresh `ed25519` keypair -> provision the public key onto the remote instance -> optionally add a clean, idempotent `Host` entry to `~/.ssh/config` -> connect immediately.
-- **Zero runtime dependencies**: Built purely on the Python 3.10+ standard library with a built-in Alibaba Cloud OpenAPI V3 (`ACS3-HMAC-SHA256`) signer. Ships as a single `~45 KiB` executable `.pyz` or standard `uv` / `pipx` / `pip` package.
-- **Synchronized `0600` credentials**: Automatically syncs the `proxyclient` credential JSON with strict `0600` permissions (hardening official `proxyclient config`'s default `0644`).
-- **Automatic ambient-proxy bypass**: Strips `http_proxy` / `https_proxy` / `ALL_PROXY` in `ProxyCommand` by default so Aliyun DSW gateways connect in ~1s instead of stalling on system proxy probes.
-- **Companion [`tend`](https://github.com/imAlpaCat/tend) keep-warm integration (optional)**: One-command remote install & startup (`dswpilot tend setup`, with automatic China mirror fallback), concurrent multi-node status table (`dswpilot tend status`), instant PTY TUI attach (`dswpilot tend tui <target>`), and seamless `dswpilot q <target> --tend` post-queue keep-warm protection.
-- **Unattended GPU auto-queuing (`dswpilot q <instance>`)**: Detached background daemon with `flock`-backed liveness detection, exponential backoff on rapid failures, webhook notifications (Feishu / DingTalk / Slack / Discord / JSON), and optional `--on-ready` remote hook.
+| Friction Point | Manual PAI-DSW Workflow | With `dswpilot` |
+|---|---|---|
+| **Runtime footprint** | Install `aliyun` CLI or heavy SDK dependency trees | **0 runtime dependencies**; single `62 KiB` `.pyz` runs directly on bare servers |
+| **Credential hygiene** | Enter AccessKeys twice; official `proxyclient config` writes `0644` files | Single login syncs both API config and `proxyclient` TOML credentials atomically with **`0600`** |
+| **Connection latency** | Ambient `http_proxy`/`https_proxy` causes `proxyclient` to stall 7–8s on proxy probes | `ProxyCommand` strips ambient proxy env vars (`env -u ...`) for **~1s direct** gateway handshakes |
+| **Multi-node SSH setup** | Look up Instance IDs, hand-edit `~/.ssh/config`, paste keys per node, hit `Host` case mismatches | Arrow-key + Space multi-select, shared SSH key, 3-tier remote key provisioning, fenced `~/.ssh/config` + backup |
+| **Busy GPU queues** | Repeatedly click Start in the console when queues time out | Detached daemon (`dswpilot q`) with `flock` liveness checks, exponential backoff, and webhooks |
+| **Idle shutdown risk** | Overnight queued GPU starts running and gets reclaimed while idle | `dswpilot q <name> --tend --tend-install` launches [`tend`](https://github.com/imAlpaCat/tend) automatically on `Running` |
 
 ---
 
@@ -40,12 +50,15 @@ Requires only `python3` (3.10+):
 curl -fsSL https://raw.githubusercontent.com/imAlpaCat/dswpilot/main/scripts/install.sh | bash
 ```
 
-Or download `dswpilot.pyz` directly from [GitHub Releases](https://github.com/imAlpaCat/dswpilot/releases):
+Or download `dswpilot.pyz` directly from [GitHub Releases](https://github.com/imAlpaCat/dswpilot/releases/latest):
 
 ```bash
 chmod +x dswpilot.pyz
 mv dswpilot.pyz ~/.local/bin/dswpilot
 ```
+
+> [!TIP]
+> Behind restricted GitHub networks, copy `dswpilot.pyz` via `scp` to `~/.local/bin/dswpilot` or set `DSWPILOT_GH_PROXY` when invoking `install.sh`. Runtime traffic talks directly to Alibaba Cloud endpoints without needing a proxy.
 
 ### Option 2: `uv` / `pipx` / `pip`
 
@@ -53,43 +66,127 @@ mv dswpilot.pyz ~/.local/bin/dswpilot
 uv tool install git+https://github.com/imAlpaCat/dswpilot.git
 # or
 pipx install git+https://github.com/imAlpaCat/dswpilot.git
+# or from source
+git clone https://github.com/imAlpaCat/dswpilot.git && cd dswpilot && pip install -e .
 ```
 
 ---
 
 ## Quick Start
 
+Launch the guided 5-step wizard:
+
 ```bash
 dswpilot connect
 ```
 
-## Command Reference
+1. **Credentials & Workspace**: Prompts (hidden) for AccessKey ID/Secret with a direct link to the [Alibaba Cloud RAM AK console](https://ram.console.aliyun.com/manage/ak), verifies identity via `sts:GetCallerIdentity`, and discovers PAI workspaces automatically.
+2. **Official `proxyclient`**: Resolves the matching platform binary from [Alibaba Cloud's SSH docs](https://help.aliyun.com/zh/pai/connect-to-a-dsw-instance-over-ssh), downloads with a live progress bar upon confirmation, validates the executable header, and verifies `proxyclient -v`.
+3. **Multi-instance selection**: Interactive `↑/↓` navigation, `Space` checkboxes, `a` toggle-all, `Enter` confirm (gracefully falls back to numbered `1,2` / `1-3` / `all` input on non-TTY terminals or `DSWPILOT_PLAIN_UI=1`).
+4. **SSH keypair & remote provisioning**: Reuse any `~/.ssh/*.pub` keypair or generate a fresh `ed25519` key. If passwordless SSH is not yet accepted, offers 3 provisioning paths: SSH push over existing auth, `UpdateInstance` OpenAPI, or an injection-safe WebTerminal one-liner with instant verification.
+5. **`~/.ssh/config` integration**: Backs up existing config (`0600`) and upserts fenced `# >>> dswpilot managed: ... >>>` blocks with lowercase aliases. Connect anytime via:
 
 ```bash
-dswpilot connect [target]              # Full interactive onboarding & SSH setup
-dswpilot init                          # Configure or update credentials/region/workspace
-dswpilot doctor                        # Diagnose Python, SSH, proxyclient, permissions, and connectivity
-dswpilot ls [--all] [--json]           # List instances with spec & queue status
-dswpilot status <target> [--json]      # Inspect instance details
-dswpilot events <target> [-n 20]       # View recent PAI-DSW system events
-dswpilot start <target>                # Idempotent StartInstance
-dswpilot stop <target>                 # Stop instance (interactive confirmation)
-dswpilot ssh <target> [-- <cmd>]       # Direct SSH via proxyclient
-dswpilot gpu [targets...] [--json]     # Concurrent nvidia-smi overview across Running instances
-dswpilot tunnel <target> 6006 18888:8888  # One-command SSH port forwarding with conflict check
-dswpilot q <target> --tend --tend-install  # Auto-queue + launch tend keep-warm once Running
-dswpilot q ls | logs -f | cancel       # Manage background queue workers
-dswpilot tend setup [targets...]       # Install & start tend remotely (auto mirror fallback)
-dswpilot tend status [targets...]      # Concurrent multi-node tend keep-warm & risk overview
-dswpilot tend up|stop|mode|tui         # Remote tend control & live Braille TUI attachment
-dswpilot ssh-config list|add|remove    # Manage dswpilot entries in ~/.ssh/config
-dswpilot proxyclient status|install    # Manage official proxyclient binary
-dswpilot profiles                      # List saved profiles (`-p <name>` to switch)
+ssh gpu4090-a
 ```
 
-## Minimal RAM Policy
+Works seamlessly with `scp`, `rsync`, and VS Code / Cursor Remote-SSH.
 
-Create or copy your AccessKey at <https://ram.console.aliyun.com/manage/ak>. For RAM sub-accounts, attach:
+---
+
+## Workflows
+
+### 1. Multi-node GPU overview & port forwarding
+
+```bash
+# Concurrent nvidia-smi overview across all Running instances (supports --json)
+dswpilot gpu
+
+# Forward remote 6006 (TensorBoard) and 8888 (Jupyter -> local 18888) with port conflict pre-checks
+dswpilot tunnel gpu4090-a 6006 18888:8888
+```
+
+### 2. Unattended auto-queuing with webhooks & keep-warm
+
+```bash
+export DSWPILOT_WEBHOOK_URL="https://hooks.slack.com/services/..."
+dswpilot q gpu4090-a --max-hours 8 --webhook --tend --tend-install
+
+dswpilot q ls
+dswpilot q logs gpu4090-a -f
+dswpilot q cancel gpu4090-a     # stops the queue worker only; never stops the instance
+```
+
+### 3. Multi-profile & `~/.ssh/config` hygiene
+
+```bash
+dswpilot profiles
+dswpilot -p team-b ls
+dswpilot ssh-config list
+dswpilot ssh-config remove gpu4090-a
+dswpilot doctor
+```
+
+---
+
+## Companion Integration with `tend`
+
+[`tend`](https://github.com/imAlpaCat/tend) is a 2.2 MiB single-binary Rust daemon providing container-accurate cgroup/NVML telemetry and yield-first keep-warm protection without `systemd`. Both tools remain completely decoupled while fitting together cleanly:
+
+```text
+  Local Workstation                               Cloud PAI-DSW Container
+┌────────────────────────────┐                  ┌───────────────────────────┐
+│ dswpilot (Control Plane)   │  OpenAPI V3      │                           │
+│  · Auto-queuing (q)        │ ────────────────▶│ Alibaba Cloud PAI-DSW     │
+│  · SSH / keys / tunnels    │                  │                           │
+│  · Fleet GPU & tend views  │ proxyclient SSH  │  tend (In-Container Guard)│
+│    (gpu / tend status)     │ ────────────────▶│   · cgroup + NVML metrics │
+│                            │                  │   · yield-first pulses    │
+└────────────────────────────┘                  └───────────────────────────┘
+```
+
+```bash
+# Install remotely (direct GitHub with automatic mirror fallback) & run `tend up --initial-pulse`
+dswpilot tend setup gpu4090-a gpu4090-b
+
+# Concurrent fleet overview: state, risk level, idle/remaining window, and daily pulses
+dswpilot tend status
+
+# Switch guard mode live or attach directly to the remote Braille TUI (`q` detaches safely)
+dswpilot tend mode gpu4090-a gpu_pulse
+dswpilot tend tui gpu4090-a
+```
+
+---
+
+## Command Reference
+
+| Command | Description |
+|---|---|
+| `dswpilot connect [targets...]` | Interactive 5-step onboarding wizard (supports multi-select) |
+| `dswpilot init` / `login` | Configure or update AccessKey, region, and workspace |
+| `dswpilot doctor` | Diagnose Python, SSH, `proxyclient`, permissions, and API reachability |
+| `dswpilot ls [--all] [--json]` | List instances with hardware spec and queue status |
+| `dswpilot status <target>` | Inspect single-instance state and failure reasons |
+| `dswpilot events <target> [-n 20]` | View recent PAI-DSW platform events |
+| `dswpilot start <target>` / `stop <target>` | Idempotent start / confirmed stop |
+| `dswpilot ssh <target> [-- <cmd>]` | Direct SSH via `proxyclient` (no `~/.ssh/config` required) |
+| `dswpilot gpu [targets...] [--json]` | Concurrent `nvidia-smi` summary across Running instances |
+| `dswpilot tunnel <target> <ports...>` | Local SSH port forwarding (`6006` or `16006:6006`) |
+| `dswpilot q <target>` / `q ls` / `q logs -f` / `q cancel` | Detached auto-queue daemon (`--tend`, `--webhook`, `--on-ready`) |
+| `dswpilot tend setup \| status \| up \| stop \| mode \| tui` | Remote `tend` deployment, fleet monitoring, control, and TUI |
+| `dswpilot ssh-config list \| add \| remove` | Idempotent management of fenced `~/.ssh/config` blocks |
+| `dswpilot proxyclient status \| install [src]` | Detect or download official `proxyclient` binary |
+| `dswpilot profiles` | List saved profiles (switch globally with `-p <name>`) |
+
+---
+
+## Configuration & Troubleshooting
+
+<details>
+<summary><strong>Minimal RAM Policy for Sub-accounts (JSON)</strong></summary>
+
+Attach this policy to your RAM user (`paidsw:GetToken` is required by `proxyclient`):
 
 ```json
 {
@@ -113,6 +210,82 @@ Create or copy your AccessKey at <https://ram.console.aliyun.com/manage/ak>. For
 }
 ```
 
-## License
+</details>
 
-[MIT](LICENSE)
+<details>
+<summary><strong>Environment Variables</strong></summary>
+
+| Variable | Purpose |
+|---|---|
+| `DSWPILOT_PROFILE` | Default profile name |
+| `DSWPILOT_PROXY` | Explicit HTTP(S) proxy for Alibaba Cloud OpenAPI calls (default: direct) |
+| `DSWPILOT_PROXYCLIENT` | Override path to `proxyclient` executable |
+| `DSWPILOT_WEBHOOK_URL` | Webhook URL for queue notifications (Feishu / DingTalk / Slack / Discord / JSON) |
+| `DSWPILOT_PLAIN_UI=1` | Disable raw-key menus and fall back to numbered prompts |
+| `NO_COLOR=1` | Disable ANSI terminal colors |
+| `DSWPILOT_GH_PROXY` | Optional GitHub mirror prefix for `scripts/install.sh` |
+| `DSWPILOT_CONFIG_DIR` / `DATA_DIR` / `STATE_DIR` / `SSH_DIR` | Override default XDG / `~/.ssh` directories |
+
+</details>
+
+<details>
+<summary><strong>FAQ</strong></summary>
+
+- **Why does `ssh <alias>` say `Could not resolve hostname`?**  
+  OpenSSH `Host` matching is case-sensitive. `dswpilot` suggests lowercase aliases by default; verify exact spelling with `dswpilot ssh-config list`.
+- **Why does manual `proxyclient` take 7–8s or print `[proxy.Provider.readSystemEnvProxy]`?**  
+  Ambient `http_proxy`/`https_proxy` variables trigger proxy probing. Entries managed by `dswpilot` strip those variables automatically via `env -u ...`.
+- **Why did `proxyclient` fail with `Forbidden` / `Get access token failed`?**  
+  Check that your AccessKey and Region match the instance, and that RAM sub-accounts have `paidsw:GetToken`.
+
+</details>
+
+<details>
+<summary><strong>Architecture & XDG Layout</strong></summary>
+
+```text
+src/dswpilot/
+ ├── aliyun_v3.py      # Zero-dependency ACS3-HMAC-SHA256 V3 signer + safe read retries
+ ├── dsw_api.py        # STS / AIWorkspace / PAI-DSW client with owner isolation
+ ├── config.py         # Multi-profile atomic store + synchronized 0600 proxyclient.<profile>.toml
+ ├── proxyclient.py    # Official URL resolution, progress download, ProxyCommand builder
+ ├── ssh_keys.py       # Keypair discovery/generation + injection-safe remote authorized_keys
+ ├── ssh_config.py     # Backed-up, fenced ~/.ssh/config management
+ ├── queue_engine.py   # Detached daemon, flock liveness checks, backoff, webhooks
+ ├── remote_ops.py     # Concurrent nvidia-smi overview (`gpu`) & port forwarding (`tunnel`)
+ ├── tend_ops.py       # Companion imAlpaCat/tend installer, status parser, control & TUI
+ ├── ui.py             # Raw-key arrow/checkbox menus, CJK-aware tables, progress bar
+ └── cli.py            # Unified CLI entrypoint
+```
+
+Local state follows XDG conventions:
+- Credentials: `~/.config/dswpilot/` (`0700` dir, `0600` files)
+- Managed binary: `~/.local/share/dswpilot/bin/proxyclient`
+- Queue logs & locks: `~/.local/state/dswpilot/queues/`
+
+</details>
+
+---
+
+## Security
+
+- **Owner isolation**: Mutating operations verify identity via `sts:GetCallerIdentity` and refuse to operate on instances owned by another user.
+- **Strict permissions (`0600`)**: Credentials and synchronized `proxyclient` TOML files are written atomically (`0600`) and verified on load; webhook secrets are passed via child environment variables instead of CLI arguments; `proxyclient` downloads refuse plaintext `http://`.
+- **Non-destructive SSH edits**: Always backs up `~/.ssh/config` (`0600`) before touching only fenced managed blocks.
+
+See [SECURITY.md](SECURITY.md) for details.
+
+---
+
+## Development
+
+```bash
+PYTHONPATH=src pytest -v          # Run all 51 offline unit & PTY tests
+ruff check src tests scripts      # Lint
+mypy src                          # Typecheck
+python3 scripts/build_pyz.py      # Build standalone dist/dswpilot.pyz
+```
+
+## Documentation & License
+
+[CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md) · [CONTRIBUTING](CONTRIBUTING.md) · [MIT License](LICENSE)
