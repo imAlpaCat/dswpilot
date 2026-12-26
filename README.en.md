@@ -255,7 +255,8 @@ src/dswpilot/
  ├── remote_ops.py     # Concurrent nvidia-smi overview (`gpu`) & port forwarding (`tunnel`)
  ├── tend_ops.py       # Companion imAlpaCat/tend installer, status parser, control & TUI
  ├── ui.py             # Raw-key arrow/checkbox menus, CJK-aware tables, progress bar
- └── cli.py            # Unified CLI entrypoint
+ ├── wizard.py         # Interactive 5-step `init` / `connect` onboarding wizards
+ └── cli.py            # Unified CLI dispatcher
 ```
 
 Local state follows XDG conventions:

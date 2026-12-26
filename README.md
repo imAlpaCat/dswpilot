@@ -259,7 +259,8 @@ src/dswpilot/
  ├── remote_ops.py     # 并发 nvidia-smi 巡检 (`gpu`) 与端口冲突预检转发 (`tunnel`)
  ├── tend_ops.py       # imAlpaCat/tend 远端安装、状态巡检、控制与 TUI 联动
  ├── ui.py             # termios/tty 方向键与空格多选菜单、CJK 宽字符表格与进度条
- └── cli.py            # 统一命令行入口
+ ├── wizard.py         # `init` / `connect` 5 步交互式引导向导
+ └── cli.py            # 统一命令行调度入口
 ```
 
 本地状态遵循 XDG 规范：

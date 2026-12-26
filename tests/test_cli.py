@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import builtins
+import json
 import shutil
+import socket
 import stat
 from pathlib import Path
 
 import pytest
 
-from dswpilot import cli, config, dsw_api, ssh_config
+from dswpilot import cli, config, dsw_api, ssh_config, wizard
 from dswpilot.dsw_api import CallerIdentity, WorkspaceInfo
+from dswpilot.remote_ops import GpuDevice, GpuNodeReport
+from dswpilot.tend_ops import TendNodeReport, TendStatusInfo
 
 
 def test_normalize_argv_queue_shorthands() -> None:
@@ -102,7 +106,7 @@ def test_connect_wizard_end_to_end(
             "WorkspaceId": "100001",
         },
     )
-    monkeypatch.setattr(cli, "test_key_auth", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(wizard, "test_key_auth", lambda **kwargs: (True, "ok"))
 
     rc = cli.main(["connect", "--no-ssh"])
     assert rc == 0
@@ -226,7 +230,7 @@ def test_connect_wizard_multi_select_instances(
         "get_instance_verified",
         lambda self, iid, uid, **kwargs: by_id[iid],
     )
-    monkeypatch.setattr(cli, "test_key_auth", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(wizard, "test_key_auth", lambda **kwargs: (True, "ok"))
 
     assert cli.main(["connect", "--no-ssh"]) == 0
 
@@ -249,6 +253,110 @@ def test_queue_tend_composes_on_ready_hook() -> None:
     assert "up --mode gpu_pulse --initial-pulse" in hook
     assert "TEND_GITHUB_MIRROR" in hook
     assert "echo hi" in hook
+
+
+def _setup_saved_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DSWPILOT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("DSWPILOT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("DSWPILOT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DSWPILOT_SSH_DIR", str(tmp_path / "ssh"))
+    fake_pc = tmp_path / "fake_proxyclient"
+    fake_pc.write_text("#!/bin/sh\necho 'proxyclient version 1.1.1'\n", encoding="utf-8")
+    fake_pc.chmod(0o755)
+    monkeypatch.setenv("DSWPILOT_PROXYCLIENT", str(fake_pc))
+    config.save_profile(
+        config.ProfileConfig(
+            name="default",
+            region="cn-beijing",
+            access_key_id="LTAI5tCliTest1234",
+            access_key_secret="CliSecret5678",
+            workspace_id="100001",
+        )
+    )
+
+
+def test_gpu_cli_json_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_saved_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_caller_identity",
+        lambda self: CallerIdentity("123456", "123456", "arn:ram::123", "RAMUser"),
+    )
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "list_instances",
+        lambda self, **kwargs: (
+            [{"InstanceId": "dsw-gpu1", "InstanceName": "gpu-a", "Status": "Running"}],
+            1,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "probe_instances_gpus_concurrent",
+        lambda *a, **kw: [
+            GpuNodeReport(
+                "gpu-a",
+                "dsw-gpu1",
+                [GpuDevice(0, "NVIDIA GeForce RTX 4090", 0, 46068, 0)],
+            )
+        ],
+    )
+    assert cli.main(["gpu", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total_gpus"] == 1
+    assert payload["idle_gpus"] == 1
+    assert payload["nodes"][0]["name"] == "gpu-a"
+
+
+def test_tend_status_cli_json_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_saved_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_caller_identity",
+        lambda self: CallerIdentity("123456", "123456", "arn:ram::123", "RAMUser"),
+    )
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "list_instances",
+        lambda self, **kwargs: (
+            [{"InstanceId": "dsw-gpu1", "InstanceName": "gpu-a", "Status": "Running"}],
+            1,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "probe_instances_tend_concurrent",
+        lambda *a, **kw: [
+            TendNodeReport(
+                "gpu-a",
+                "dsw-gpu1",
+                TendStatusInfo("0.1.1", "ACTIVE", "SAFE", "minimal_cpu", 60, 28740, 28800, 1, 3),
+                installed=True,
+                running=True,
+            )
+        ],
+    )
+    assert cli.main(["tend", "status", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["running_tend"] == 1
+    assert payload["nodes"][0]["tend"]["risk_level"] == "SAFE"
+
+
+def test_tunnel_cli_rejects_occupied_local_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_saved_env(tmp_path, monkeypatch)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        busy_port = s.getsockname()[1]
+        rc = cli.main(["tunnel", "gpu-a", str(busy_port)])
+    assert rc == 1
+    assert "已被占用" in capsys.readouterr().err
 
 
 def test_ssh_config_list_and_remove_cli(
