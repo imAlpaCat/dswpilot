@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -201,7 +202,12 @@ def _validate_binary_file(path: Path) -> None:
         )
 
 
-def install_proxyclient(source: str, *, proxy: str = "") -> tuple[Path, str]:
+def install_proxyclient(
+    source: str,
+    *,
+    proxy: str = "",
+    on_progress: Callable[[int, int | None], None] | None = None,
+) -> tuple[Path, str]:
     """Install `proxyclient` from a local file path or HTTPS URL into managed storage."""
     dst = managed_proxyclient_path()
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -221,7 +227,19 @@ def install_proxyclient(source: str, *, proxy: str = "") -> tuple[Path, str]:
             req = Request(source, headers={"User-Agent": f"dswpilot/{__version__}"})
             try:
                 with opener.open(req, timeout=120) as resp, tmp_path.open("wb") as out:
-                    shutil.copyfileobj(resp, out)
+                    raw_len = resp.headers.get("Content-Length")
+                    total = int(raw_len) if raw_len and raw_len.isdigit() else None
+                    downloaded = 0
+                    if on_progress:
+                        on_progress(0, total)
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if on_progress:
+                            on_progress(downloaded, total)
             except (URLError, http.client.HTTPException, OSError) as exc:
                 raise SshError(f"Failed to download proxyclient from {source}: {exc}") from exc
         else:

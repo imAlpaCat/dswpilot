@@ -428,7 +428,17 @@ def _interactive_login(
     return final_profile
 
 
-def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
+def _download_with_progress(source: str, *, proxy: str) -> tuple[Path, str]:
+    on_progress, finish = ui.make_download_progress_callback()
+    try:
+        return install_proxyclient(source, proxy=proxy, on_progress=on_progress)
+    finally:
+        finish()
+
+
+def _ensure_proxyclient_interactive(profile: ProfileConfig, *, step_label: bool = False) -> Path:
+    if step_label:
+        ui.step_heading(2, 5, "检查 / 安装官方 proxyclient")
     pc = find_proxyclient(profile.proxyclient_path or None)
     if pc:
         ver = get_proxyclient_version(pc) or "未知版本"
@@ -436,7 +446,8 @@ def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
         return pc
 
     plat = current_platform_label()
-    ui.heading("安装阿里云 PAI-DSW 官方 proxyclient")
+    if not step_label:
+        ui.heading("安装阿里云 PAI-DSW 官方 proxyclient")
     ui.warn(f"本机尚未找到 proxyclient 可执行文件（当前平台：{plat}）。")
     if not ui.is_interactive():
         raise FatalApiError(
@@ -453,7 +464,7 @@ def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
         if ui.prompt_confirm("是否确认从阿里云官方直链自动下载安装 proxyclient？", default=True):
             ui.info("正在从阿里云下载官方 proxyclient（约 14 MB）...")
             try:
-                dst, ver = install_proxyclient(official_url, proxy=profile.effective_proxy())
+                dst, ver = _download_with_progress(official_url, proxy=profile.effective_proxy())
                 ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
                 return dst
             except DswPilotError as exc:
@@ -467,7 +478,7 @@ def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
     while True:
         source = ui.prompt_text("请粘贴本地 proxyclient 文件路径或自定义 HTTPS 下载链接")
         try:
-            dst, ver = install_proxyclient(source, proxy=profile.effective_proxy())
+            dst, ver = _download_with_progress(source, proxy=profile.effective_proxy())
             ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
             return dst
         except DswPilotError as exc:
@@ -479,11 +490,16 @@ def _ensure_proxyclient_interactive(profile: ProfileConfig) -> Path:
 def _select_or_create_keypair_interactive(
     profile: ProfileConfig,
     explicit_identity: str | None = None,
+    *,
+    step_label: bool = False,
 ) -> KeyPairInfo:
     if explicit_identity:
         return load_keypair_from_private(Path(explicit_identity))
 
-    ui.heading("选择或生成 SSH 公私钥")
+    if step_label:
+        ui.step_heading(4, 5, "选择或生成 SSH 公私钥")
+    else:
+        ui.heading("选择或生成 SSH 公私钥")
     discovered = discover_local_keypairs()
     default_idx = 0
     if profile.default_identity_file:
@@ -690,6 +706,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             else:
                 raise
         else:
+            ui.step_heading(1, 5, "阿里云账号检查")
             ui.info(
                 f"当前使用配置 {profile.name!r}"
                 f"（地域={profile.region}，AK={mask_access_key(profile.access_key_id)}，"
@@ -699,7 +716,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 profile = _interactive_login(profile_name=args.profile)
 
     cred_path = sync_proxyclient_credentials(profile)
-    proxyclient_bin = _ensure_proxyclient_interactive(profile)
+    proxyclient_bin = _ensure_proxyclient_interactive(profile, step_label=True)
 
     client = DswApiClient(profile)
     uid = client.get_caller_identity().user_id
@@ -714,17 +731,17 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 seen_ids.add(iid)
                 selected_infos.append(info)
     else:
-        ui.heading("选择目标 PAI-DSW 实例（支持自由多选）")
+        ui.step_heading(3, 5, "选择目标 PAI-DSW 实例（支持自由多选）")
         rows, _ = client.list_instances(all_visible=args.all, owner_uid=uid)
         if not rows:
             raise FatalApiError(
                 "当前工作空间下未找到 DSW 实例。可运行 `dswpilot init` 核对地域/工作空间，或加 `--all` 查看共享实例。"
             )
         labels = [
-            f"{str(r.get('InstanceName') or '-'):<18}  "
-            f"{str(r.get('Status') or '-'):<10}  "
-            f"{describe_instance_spec(r):<18}  "
-            f"{str(r.get('InstanceId') or '')}"
+            f"{ui.pad_right(str(r.get('InstanceName') or '-'), 18)}  "
+            f"{ui.pad_right(ui.format_status(str(r.get('Status') or '-')), 12)}  "
+            f"{ui.pad_right(describe_instance_spec(r), 18)}  "
+            f"{ui.dim(str(r.get('InstanceId') or ''))}"
             for r in rows
         ]
         running_indices = [i for i, r in enumerate(rows) if r.get("Status") == "Running"]
@@ -746,7 +763,9 @@ def cmd_connect(args: argparse.Namespace) -> int:
             ui.warn("多选模式下已忽略 `--alias`，将为每台实例分别建议并确认别名。")
 
     # Select or generate the SSH keypair once and reuse across all selected instances.
-    keypair = _select_or_create_keypair_interactive(profile, explicit_identity=args.identity)
+    keypair = _select_or_create_keypair_interactive(
+        profile, explicit_identity=args.identity, step_label=True
+    )
 
     updated_profile = ProfileConfig(
         name=profile.name,
@@ -765,6 +784,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
     # Batch-offer SSH config integration smoothly; for single instance ask directly as before.
     add_all_to_ssh_config: bool | None = None
     if multi:
+        ui.step_heading(5, 5, "远端公钥配置与写入 ~/.ssh/config")
         add_all_to_ssh_config = ui.prompt_confirm(
             f"是否将这 {len(selected_infos)} 台实例全部添加到 {ssh_config_file()}？",
             default=True,
@@ -828,6 +848,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             cmd = build_webterminal_paste_command(keypair.public_key_line)
             print(f"\n  待 {name} 进入 Running 后，如尚未写入公钥，可在 WebTerminal 执行：\n    {cmd}\n")
 
+        if not multi:
+            ui.step_heading(5, 5, "写入 ~/.ssh/config（可选）")
         chosen_alias: str | None = None
         should_add_ssh = (
             add_all_to_ssh_config
@@ -836,8 +858,6 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 f"是否将 {name}（{iid}）添加到 {ssh_config_file()}？", default=True
             )
         )
-        if not multi:
-            ui.heading("写入 ~/.ssh/config（可选）")
         if should_add_ssh:
             default_alias = (args.alias if not multi and args.alias else None) or suggest_alias(
                 name, iid
@@ -897,9 +917,11 @@ def cmd_connect(args: argparse.Namespace) -> int:
         summary_rows = [
             [
                 str(r["name"]),
-                str(r["status"]),
-                f"ssh {r['alias']}" if r["alias"] else "(未写入 ~/.ssh/config)",
-                "免密已验证" if r["verified"] else ("未验证" if r["status"] == "Running" else "待运行"),
+                ui.format_status(str(r["status"])),
+                ui.cyan(f"ssh {r['alias']}") if r["alias"] else ui.dim("(未写入 ~/.ssh/config)"),
+                ui.green("免密已验证")
+                if r["verified"]
+                else (ui.yellow("未验证") if r["status"] == "Running" else ui.dim("待运行")),
             ]
             for r in results
         ]
@@ -986,14 +1008,14 @@ def cmd_ls(args: argparse.Namespace) -> int:
     table_rows = [
         [
             str(r.get("InstanceName") or "-"),
-            str(r.get("Status") or "-"),
+            ui.format_status(str(r.get("Status") or "-")),
             describe_instance_spec(r),
             str(r.get("InstanceId") or "-"),
             format_queue_cell(qstates.get(str(r.get("InstanceId") or ""))),
         ]
         for r in rows
     ]
-    print(ui.render_table(["NAME", "STATUS", "SPEC", "INSTANCE_ID", "QUEUE"], table_rows))
+    print(ui.render_table(["实例名", "状态", "规格", "INSTANCE_ID", "后台排队"], table_rows))
     return 0
 
 
@@ -1026,7 +1048,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"{name}  {status}  ({iid})")
+    print(f"{ui.bold(name)}  {ui.format_status(status)}  {ui.dim(f'({iid})')}")
     print(f"  规格      {describe_instance_spec(info)}")
     print(f"  地域      {profile.region}  工作空间={info.get('WorkspaceId')}")
     if info.get("ReasonCode") or info.get("ReasonMessage"):
@@ -1453,7 +1475,7 @@ def cmd_proxyclient(args: argparse.Namespace) -> int:
                     return 0
             ui.info("正在下载官方 proxyclient（约 14 MB）...")
             source = official_url
-        dst, ver = install_proxyclient(source, proxy=proxy)
+        dst, ver = _download_with_progress(source, proxy=proxy)
         ui.ok(f"已安装 proxyclient 至 {dst}（{ver}）")
         return 0
 
