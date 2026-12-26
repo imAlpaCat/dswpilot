@@ -54,6 +54,7 @@ from dswpilot.proxyclient import (
 )
 from dswpilot.queue_engine import (
     cancel_queue_worker,
+    format_duration,
     format_queue_cell,
     list_all_queue_states,
     log_path_for,
@@ -84,6 +85,17 @@ from dswpilot.ssh_keys import (
     install_key_via_ssh,
     load_keypair_from_private,
     test_key_auth,
+)
+from dswpilot.tend_ops import (
+    VALID_TEND_MODES,
+    build_remote_tend_mode_cmd,
+    build_remote_tend_stop_cmd,
+    build_remote_tend_up_cmd,
+    build_tend_tui_ssh_argv,
+    probe_instances_tend_concurrent,
+    run_remote_tend_command,
+    validate_tend_mirror,
+    validate_tend_mode,
 )
 
 QUEUE_SUBACTIONS = {"start", "ls", "list", "status", "logs", "cancel", "stop", "_worker"}
@@ -258,6 +270,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--webhook-url", default=None, help="指定 Webhook 地址（也可设置环境变量 DSWPILOT_WEBHOOK_URL）"
     )
     q_start.add_argument("--on-ready", default=None, help="可选：实例 Running 后通过 SSH 在远端执行的命令")
+    q_start.add_argument(
+        "--tend",
+        action="store_true",
+        help="实例 Running 后自动通过 SSH 拉起远端 tend 防空闲回收保活（tend up --initial-pulse）",
+    )
+    q_start.add_argument(
+        "--tend-mode",
+        default=None,
+        choices=VALID_TEND_MODES,
+        help="配合 --tend 使用：指定 tend 保活模式",
+    )
+    q_start.add_argument(
+        "--tend-install",
+        action="store_true",
+        help="配合 --tend 使用：若远端尚未安装 tend，先自动安装（支持国内镜像回退）再拉起",
+    )
+    q_start.add_argument(
+        "--tend-mirror",
+        default=None,
+        help="配合 --tend-install 使用：自定义 GitHub 镜像前缀（如 https://gh-proxy.org/）",
+    )
     q_start.add_argument("--fg", action="store_true", help="在前台直接运行（不转入后台守护进程）")
 
     q_ls = qsub.add_parser("ls", aliases=["list", "status"], help="查看后台排队任务状态")
@@ -282,6 +315,67 @@ def build_parser() -> argparse.ArgumentParser:
     q_worker.add_argument("--webhook", action="store_true")
     q_worker.add_argument("--webhook-url", default=None)
     q_worker.add_argument("--on-ready", default=None)
+
+    # tend (companion integration with imAlpaCat/tend)
+    p_tend = sub.add_parser(
+        "tend",
+        help="联动 tend（imAlpaCat/tend）远端保活与遥测：一键部署、多机巡检、启停、切模式、直达 TUI",
+    )
+    tsub = p_tend.add_subparsers(dest="taction", required=True, metavar="操作")
+
+    t_status = tsub.add_parser("status", aliases=["ls"], help="并发查看所有 Running 实例的 tend 保活状态")
+    t_status.add_argument("targets", nargs="*", help="可选：只查指定实例（留空默认查全部 Running 实例）")
+    t_status.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    t_status.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    t_status.add_argument("--all", action="store_true", help="包含工作空间内全部可见 Running 实例")
+    t_status.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    t_setup = tsub.add_parser(
+        "setup",
+        aliases=["install"],
+        help="一键在远端 Running 实例安装（如未装）并启动 tend 保活（自动镜像回退）",
+    )
+    t_setup.add_argument("targets", nargs="*", help="可选：指定实例（留空默认对全部 Running 实例执行）")
+    t_setup.add_argument("--mode", default=None, choices=VALID_TEND_MODES, help="指定 tend 保活模式")
+    t_setup.add_argument(
+        "--no-initial-pulse",
+        action="store_true",
+        help="启动时不触发首次 initial-pulse（默认触发以同步平台空闲计时）",
+    )
+    t_setup.add_argument("--mirror", default=None, help="可选：自定义 GitHub 镜像前缀（如 https://gh-proxy.org/）")
+    t_setup.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    t_setup.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    t_setup.add_argument("--all", action="store_true", help="包含工作空间内全部可见 Running 实例")
+
+    t_up = tsub.add_parser("up", aliases=["start"], help="在远端实例启动 tend 后台保活守护进程")
+    t_up.add_argument("targets", nargs="*", help="可选：指定实例（留空默认对全部 Running 实例执行）")
+    t_up.add_argument("--mode", default=None, choices=VALID_TEND_MODES, help="指定 tend 保活模式")
+    t_up.add_argument("--initial-pulse", action="store_true", help="启动时立即执行一次保活脉冲")
+    t_up.add_argument("--install", action="store_true", help="若远端未安装 tend，自动安装后再启动")
+    t_up.add_argument("--mirror", default=None, help="配合 --install 使用的 GitHub 镜像前缀")
+    t_up.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    t_up.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    t_up.add_argument("--all", action="store_true", help="包含工作空间内全部可见 Running 实例")
+
+    t_stop = tsub.add_parser("stop", aliases=["down"], help="停止远端实例上的 tend 保活守护进程")
+    t_stop.add_argument("targets", nargs="*", help="可选：指定实例（留空默认对全部 Running 实例执行）")
+    t_stop.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    t_stop.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    t_stop.add_argument("--all", action="store_true", help="包含工作空间内全部可见 Running 实例")
+
+    t_mode = tsub.add_parser("mode", help="在线切换远端实例的 tend 保活模式")
+    t_mode.add_argument("target", help="实例名或 InstanceId")
+    t_mode.add_argument("mode", choices=VALID_TEND_MODES, help="目标模式：minimal_cpu | gpu_pulse | notify_only")
+    t_mode.add_argument("--temporary", action="store_true", help="仅内存中临时生效，不写入 config.toml")
+    t_mode.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    t_mode.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    t_mode.add_argument("--all", action="store_true", help="允许操作工作空间内共享实例")
+
+    t_tui = tsub.add_parser("tui", help="分配 PTY 直接打开远端实例的 tend 实时曲线 TUI（按 q 退出后台继续保活）")
+    t_tui.add_argument("target", help="实例名或 InstanceId")
+    t_tui.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    t_tui.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    t_tui.add_argument("--all", action="store_true", help="允许操作工作空间内共享实例")
 
     # ssh-config
     p_sc = sub.add_parser("ssh-config", help="管理 ~/.ssh/config 中由 dswpilot 托管的条目")
@@ -959,6 +1053,30 @@ def cmd_connect(args: argparse.Namespace) -> int:
         print(ui.render_table(["实例名", "状态", "连接命令", "免密状态"], summary_rows))
         print()
 
+    verified_running = [r for r in results if r["status"] == "Running" and r["verified"]]
+    if verified_running and ui.prompt_confirm(
+        "是否为已就绪的实例安装/开启 tend（防 PAI-DSW 空闲回收保活）？",
+        default=False,
+    ):
+        tend_cmd = build_remote_tend_up_cmd(initial_pulse=True, auto_install=True)
+        for r in verified_running:
+            ui.info(f"正在 {r['name']} 上检查并拉起 tend...")
+            rc_t, out_t, err_t = run_remote_tend_command(
+                instance_id=str(r["iid"]),
+                region=updated_profile.region,
+                proxyclient_bin=proxyclient_bin,
+                cred_path=cred_path,
+                remote_cmd=tend_cmd,
+                identity_file=keypair.private_key,
+                timeout=120,
+            )
+            if rc_t == 0:
+                last_line = (out_t or "tend running").strip().splitlines()[-1]
+                ui.ok(f"{r['name']}：{last_line}")
+            else:
+                detail = (err_t or out_t or f"exit {rc_t}").strip().splitlines()[-1]
+                ui.warn(f"{r['name']} 启动 tend 未成功：{detail}")
+
     running_results = [r for r in results if r["status"] == "Running"]
     if running_results and not args.no_ssh:
         if len(running_results) == 1:
@@ -1412,6 +1530,257 @@ def _resolve_target_for_queue_offline(profile: ProfileConfig, target: str) -> tu
     return str(info["InstanceId"]), str(info.get("InstanceName") or info["InstanceId"])
 
 
+def _compose_queue_on_ready(args: argparse.Namespace) -> str | None:
+    parts: list[str] = []
+    if args.tend or args.tend_mode or args.tend_install or args.tend_mirror:
+        if args.tend_mode:
+            validate_tend_mode(args.tend_mode)
+        if args.tend_mirror:
+            validate_tend_mirror(args.tend_mirror)
+        parts.append(
+            build_remote_tend_up_cmd(
+                mode=args.tend_mode,
+                initial_pulse=True,
+                auto_install=bool(args.tend_install),
+                mirror=args.tend_mirror,
+            )
+        )
+    if args.on_ready:
+        parts.append(str(args.on_ready))
+    if not parts:
+        return None
+    return " && ".join(f"({p})" for p in parts) if len(parts) > 1 else parts[0]
+
+
+def _resolve_running_targets(
+    client: DswApiClient,
+    uid: str,
+    target_names: list[str],
+    *,
+    allow_shared: bool,
+) -> list[dict[str, Any]]:
+    targets: list[dict[str, Any]] = []
+    if target_names:
+        for t in target_names:
+            _, info = client.resolve_instance(t, owner_uid=uid, allow_shared=allow_shared)
+            if info.get("Status") != "Running":
+                ui.warn(f"跳过非 Running 实例：{info.get('InstanceName')}（{info.get('Status')}）")
+                continue
+            targets.append(info)
+    else:
+        rows, _ = client.list_instances(all_visible=allow_shared, owner_uid=uid)
+        targets = [r for r in rows if r.get("Status") == "Running"]
+    return targets
+
+
+def _format_tend_risk(risk: str) -> str:
+    upper = risk.upper()
+    if upper == "SAFE":
+        return ui.green(upper)
+    if upper == "WATCH":
+        return ui.yellow(upper)
+    if upper in ("AT_RISK", "CRITICAL"):
+        return ui.red(upper)
+    return upper
+
+
+def cmd_tend(args: argparse.Namespace) -> int:
+    action = args.taction
+    profile = load_profile(args.profile)
+    pc = find_proxyclient(profile.proxyclient_path or None)
+    if not pc:
+        raise FatalApiError(
+            "未找到 proxyclient，请先运行 `dswpilot proxyclient install` 自动安装。"
+        )
+    cred_path = sync_proxyclient_credentials(profile)
+    client = DswApiClient(profile)
+    uid = client.get_caller_identity().user_id
+    key_path = _resolve_identity_for_ops(profile, args.identity)
+
+    if action in ("status", "ls"):
+        targets = _resolve_running_targets(
+            client, uid, list(args.targets or []), allow_shared=args.all
+        )
+        if not targets:
+            if args.json:
+                print(json.dumps({"nodes": [], "running_tend": 0}, ensure_ascii=False, indent=2))
+                return 0
+            print("当前没有处于 Running 状态的实例。")
+            return 0
+        if not args.json:
+            ui.info(f"正在并发巡检 {len(targets)} 台 Running 实例的 tend 保活状态...")
+        reports = probe_instances_tend_concurrent(
+            targets,
+            region=profile.region,
+            proxyclient_bin=pc,
+            cred_path=cred_path,
+            identity_file=key_path,
+            user=args.user,
+        )
+        running_cnt = sum(1 for r in reports if r.running)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "region": profile.region,
+                        "workspace": profile.workspace_id,
+                        "total_nodes": len(reports),
+                        "running_tend": running_cnt,
+                        "nodes": [r.to_dict() for r in reports],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        table_rows: list[list[str]] = []
+        for rep in reports:
+            if rep.status is None:
+                badge = ui.dim("未安装") if not rep.installed else ui.yellow("未运行")
+                table_rows.append([rep.instance_name, badge, "-", "-", "-", rep.error])
+                continue
+            st = rep.status
+            idle_desc = f"{format_duration(st.elapsed_secs)} / 剩 {format_duration(st.remaining_secs)}"
+            table_rows.append(
+                [
+                    rep.instance_name,
+                    ui.green(st.state) if st.state in ("ACTIVE", "KEEPING_WARM") else ui.yellow(st.state),
+                    _format_tend_risk(st.risk_level),
+                    st.mode,
+                    idle_desc,
+                    f"今日 {st.pulses_today} 次（v{st.version}）",
+                ]
+            )
+        print()
+        print(ui.render_table(["实例名", "状态", "风险", "模式", "空闲 / 剩余窗口", "脉冲 / 备注"], table_rows))
+        print(f"\n  汇总：{len(reports)} 台 Running 实例 · {running_cnt} 台 tend 正在保活")
+        return 0
+
+    if action in ("setup", "install", "up", "start"):
+        is_setup = action in ("setup", "install")
+        auto_install = is_setup or bool(getattr(args, "install", False))
+        initial_pulse = (not bool(getattr(args, "no_initial_pulse", False))) if is_setup else bool(getattr(args, "initial_pulse", False))
+        mirror = getattr(args, "mirror", None)
+        if mirror:
+            validate_tend_mirror(mirror)
+        targets = _resolve_running_targets(
+            client, uid, list(args.targets or []), allow_shared=args.all
+        )
+        if not targets:
+            print("当前没有处于 Running 状态的实例。")
+            return 0
+        remote_cmd = build_remote_tend_up_cmd(
+            mode=args.mode,
+            initial_pulse=initial_pulse,
+            auto_install=auto_install,
+            mirror=mirror,
+        )
+        failures = 0
+        for info in targets:
+            iid = str(info["InstanceId"])
+            name = str(info.get("InstanceName") or iid)
+            ui.info(f"正在 {name} 上{'安装并启动' if auto_install else '启动'} tend...")
+            rc, out, err = run_remote_tend_command(
+                instance_id=iid,
+                region=profile.region,
+                proxyclient_bin=pc,
+                cred_path=cred_path,
+                remote_cmd=remote_cmd,
+                identity_file=key_path,
+                user=args.user,
+                timeout=120 if auto_install else 30,
+            )
+            if rc == 0:
+                summary = (out or "tend started").strip().splitlines()[-1]
+                ui.ok(f"{name}：{summary}")
+            elif rc == 127:
+                failures += 1
+                ui.warn(f"{name} 未安装 tend（请运行 `dswpilot tend setup {name}` 或加 `--install`）。")
+            else:
+                failures += 1
+                detail = (err or out or f"exit {rc}").strip().splitlines()[-1]
+                ui.warn(f"{name} 失败：{detail}")
+        return 1 if failures else 0
+
+    if action in ("stop", "down"):
+        targets = _resolve_running_targets(
+            client, uid, list(args.targets or []), allow_shared=args.all
+        )
+        if not targets:
+            print("当前没有处于 Running 状态的实例。")
+            return 0
+        cmd = build_remote_tend_stop_cmd()
+        failures = 0
+        for info in targets:
+            iid = str(info["InstanceId"])
+            name = str(info.get("InstanceName") or iid)
+            rc, out, err = run_remote_tend_command(
+                instance_id=iid,
+                region=profile.region,
+                proxyclient_bin=pc,
+                cred_path=cred_path,
+                remote_cmd=cmd,
+                identity_file=key_path,
+                user=args.user,
+                timeout=25,
+            )
+            if rc == 0:
+                ui.ok(f"{name}：已停止 tend 守护进程")
+            elif rc == 127:
+                ui.info(f"{name} 未安装 tend，跳过。")
+            else:
+                failures += 1
+                detail = (err or out or f"exit {rc}").strip().splitlines()[-1]
+                ui.warn(f"{name} 停止失败：{detail}")
+        return 1 if failures else 0
+
+    if action == "mode":
+        _, info = client.resolve_instance(args.target, owner_uid=uid, allow_shared=args.all)
+        iid = str(info["InstanceId"])
+        name = str(info.get("InstanceName") or iid)
+        if info.get("Status") != "Running":
+            raise FatalApiError(f"{name} 当前状态为 {info.get('Status')}，无法切换 tend 模式。")
+        cmd = build_remote_tend_mode_cmd(args.mode, temporary=args.temporary)
+        rc, out, err = run_remote_tend_command(
+            instance_id=iid,
+            region=profile.region,
+            proxyclient_bin=pc,
+            cred_path=cred_path,
+            remote_cmd=cmd,
+            identity_file=key_path,
+            user=args.user,
+            timeout=25,
+        )
+        if rc == 0:
+            summary = (out or f"mode -> {args.mode}").strip().splitlines()[-1]
+            ui.ok(f"{name}：{summary}")
+            return 0
+        if rc == 127:
+            raise FatalApiError(f"{name} 未安装 tend，请先运行 `dswpilot tend setup {name}`。")
+        detail = (err or out or f"exit {rc}").strip().splitlines()[-1]
+        raise FatalApiError(f"{name} 切换模式失败：{detail}")
+
+    if action == "tui":
+        _, info = client.resolve_instance(args.target, owner_uid=uid, allow_shared=args.all)
+        iid = str(info["InstanceId"])
+        name = str(info.get("InstanceName") or iid)
+        if info.get("Status") != "Running":
+            raise FatalApiError(f"{name} 当前状态为 {info.get('Status')}，无法打开 tend TUI。")
+        argv = build_tend_tui_ssh_argv(
+            proxyclient_bin=pc,
+            region=profile.region,
+            instance_id=iid,
+            cred_path=cred_path,
+            identity_file=key_path,
+            user=args.user,
+        )
+        _exec_binary("ssh", argv)
+        return 0
+
+    raise FatalApiError(f"未知的 tend 操作：{action}")
+
+
 def cmd_queue(args: argparse.Namespace) -> int:
     action = args.qaction
     if action == "start":
@@ -1433,6 +1802,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             ui.info(f"查看实时日志：dswpilot q logs {name} -f")
             return 0
 
+        effective_on_ready = _compose_queue_on_ready(args)
         if args.fg:
             return run_worker(
                 profile,
@@ -1443,7 +1813,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 max_hours=args.max_hours,
                 enable_webhook=args.webhook or bool(args.webhook_url),
                 webhook_url=args.webhook_url,
-                on_ready=args.on_ready,
+                on_ready=effective_on_ready,
             )
 
         pid = spawn_background_worker(
@@ -1455,9 +1825,10 @@ def cmd_queue(args: argparse.Namespace) -> int:
             max_hours=args.max_hours,
             enable_webhook=args.webhook or bool(args.webhook_url),
             webhook_url=args.webhook_url,
-            on_ready=args.on_ready,
+            on_ready=effective_on_ready,
         )
-        ui.ok(f"已开启后台自动排队：{name}（{iid}，pid={pid}，当前状态={status}）")
+        tend_note = " · 就绪后自动拉起 tend" if (args.tend or args.tend_mode or args.tend_install) else ""
+        ui.ok(f"已开启后台自动排队：{name}（{iid}，pid={pid}，当前状态={status}{tend_note}）")
         ui.info(f"查看状态：dswpilot q ls {name}")
         ui.info(f"实时日志：dswpilot q logs {name} -f")
         ui.info(f"取消排队：dswpilot q cancel {name}")
@@ -1796,6 +2167,8 @@ def main(raw_argv: list[str] | None = None) -> int:
             return cmd_tunnel(args)
         if args.command in ("queue", "q"):
             return cmd_queue(args)
+        if args.command == "tend":
+            return cmd_tend(args)
         if args.command == "ssh-config":
             return cmd_ssh_config(args)
         if args.command == "proxyclient":

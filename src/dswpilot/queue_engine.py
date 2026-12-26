@@ -379,7 +379,7 @@ def run_remote_on_ready_hook(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=120,
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:

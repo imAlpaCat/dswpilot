@@ -58,6 +58,7 @@ def test_connect_wizard_end_to_end(
             "",   # Default key comment
             "y",  # Add to ~/.ssh/config
             "",   # Accept suggested lowercase alias `gpunodea`
+            "n",  # Skip optional tend setup
         ]
     )
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
@@ -190,6 +191,7 @@ def test_connect_wizard_multi_select_instances(
             "y",    # Add all selected instances to ~/.ssh/config
             "",     # Default alias for node A (`gpunodea`)
             "",     # Default alias for node B (`gpunodeb`)
+            "n",    # Skip optional tend setup
         ]
     )
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
@@ -236,6 +238,17 @@ def test_connect_wizard_multi_select_instances(
     assert "配置完成汇总" in out
     assert "ssh gpunodea" in out
     assert "ssh gpunodeb" in out
+
+
+def test_queue_tend_composes_on_ready_hook() -> None:
+    args = cli.parse_cli_argv(
+        ["q", "gpu4090", "--tend", "--tend-mode", "gpu_pulse", "--tend-install", "--on-ready", "echo hi"]
+    )
+    hook = cli._compose_queue_on_ready(args)
+    assert hook is not None
+    assert "up --mode gpu_pulse --initial-pulse" in hook
+    assert "TEND_GITHUB_MIRROR" in hook
+    assert "echo hi" in hook
 
 
 def test_ssh_config_list_and_remove_cli(

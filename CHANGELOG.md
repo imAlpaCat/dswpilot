@@ -4,6 +4,16 @@ All notable changes to `dswpilot` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- First-class companion integration with [`tend`](https://github.com/imAlpaCat/tend) (remote keep-warm & container telemetry without `systemd`):
+  - `dswpilot tend setup [targets...]`: remotely install `tend` (direct GitHub with automatic China mirror fallback) and launch `tend up --initial-pulse`.
+  - `dswpilot tend status [targets...] [--json]`: concurrent multi-node `tend` health, risk level, remaining idle window, and pulse count overview.
+  - `dswpilot tend up / stop / mode / tui`: full remote lifecycle control and one-command PTY attachment to `tend`'s live Braille TUI.
+  - `dswpilot q <target> --tend [--tend-mode ...] [--tend-install]`: automatically launch (and optionally install) `tend` on the remote instance the moment background queuing reaches `Running`.
+  - Optional post-verification `tend` keep-warm prompt in `dswpilot connect`.
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed

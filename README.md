@@ -43,6 +43,9 @@
 - **多卡日常运维利器**：
   - `dswpilot gpu`：并发 SSH 检查全部运行中实例的 `nvidia-smi`，一屏汇总每张卡的型号、显存占用、利用率与空闲总数；
   - `dswpilot tunnel <实例> 6006 18888:8888`：一键端口转发，自动检测本地端口冲突，访问 TensorBoard / Jupyter / WebUI 不用背 `ssh -N -L`。
+- **一等联动 [`tend`](https://github.com/imAlpaCat/tend) 防空闲回收保活（可选）**：
+  - 打通“**抢卡（`dswpilot q --tend`）→ 免密建连（`dswpilot connect`）→ 远端自动装/起保活（`dswpilot tend setup`）→ 多机一屏巡检（`dswpilot tend status`）**”全生命周期闭环；
+  - 支持国内 DSW 容器自动镜像回退安装 `tend`、远程切换 `minimal_cpu`/`gpu_pulse` 模式、以及 `dswpilot tend tui <实例>` 一键直达远端实时曲线 TUI。
 - **无人值守后台自动排队（`dswpilot q <实例名>`）**：
   - 原生独立守护进程 + `flock` 文件锁探活，无需依赖 `tmux` 或外部进程管理器；
   - 遇平台排队超时自动重排、连续快速失败自动指数退避（`1m → 2m → 5m → 10m`）、稳定排队 3 分钟后自动重置退避；
@@ -126,10 +129,18 @@ dswpilot tunnel <实例名> 6006 18888:8888  # 一键本地端口转发（支持
 
 # 后台持续自动排队
 dswpilot q <实例名>                    # 简写，等价于 dswpilot queue start <实例名>
-dswpilot q <实例名> --max-hours 8 --webhook --on-ready "nvidia-smi"
+dswpilot q <实例名> --tend --tend-install --webhook  # 排到 Running 后自动安装并拉起 tend 保活 + 通知
+dswpilot q <实例名> --max-hours 8 --on-ready "nvidia-smi"
 dswpilot q ls [实例名]                 # 查看所有后台排队任务
 dswpilot q logs <实例名> -f            # 实时跟踪排队日志
 dswpilot q cancel <实例名>             # 仅停掉排队守护进程，绝不停掉实例本身
+
+# 联动 tend（imAlpaCat/tend）远端保活与遥测
+dswpilot tend setup [实例1 实例2]      # 一键远端安装（自动国内镜像回退）并启动 tend up --initial-pulse
+dswpilot tend status [实例...] [--json] # 并发巡检所有 Running 实例的保活状态、风险等级与剩余空闲窗口
+dswpilot tend up / stop [实例...]      # 远端启停 tend 守护进程
+dswpilot tend mode <实例> gpu_pulse    # 在线切换保活模式（minimal_cpu | gpu_pulse | notify_only）
+dswpilot tend tui <实例>               # 分配 PTY 直接打开远端 tend 实时曲线 TUI（按 q 退出后台继续保活）
 
 # ~/.ssh/config 与 proxyclient 管理
 dswpilot ssh-config list               # 查看由 dswpilot 托管的 Host 列表

@@ -25,6 +25,7 @@ Go from a bare Linux/macOS machine to passwordless `ssh` on your PAI-DSW GPU ins
 - **Zero runtime dependencies**: Built purely on the Python 3.10+ standard library with a built-in Alibaba Cloud OpenAPI V3 (`ACS3-HMAC-SHA256`) signer. Ships as a single `~45 KiB` executable `.pyz` or standard `uv` / `pipx` / `pip` package.
 - **Synchronized `0600` credentials**: Automatically syncs the `proxyclient` credential JSON with strict `0600` permissions (hardening official `proxyclient config`'s default `0644`).
 - **Automatic ambient-proxy bypass**: Strips `http_proxy` / `https_proxy` / `ALL_PROXY` in `ProxyCommand` by default so Aliyun DSW gateways connect in ~1s instead of stalling on system proxy probes.
+- **Companion [`tend`](https://github.com/imAlpaCat/tend) keep-warm integration (optional)**: One-command remote install & startup (`dswpilot tend setup`, with automatic China mirror fallback), concurrent multi-node status table (`dswpilot tend status`), instant PTY TUI attach (`dswpilot tend tui <target>`), and seamless `dswpilot q <target> --tend` post-queue keep-warm protection.
 - **Unattended GPU auto-queuing (`dswpilot q <instance>`)**: Detached background daemon with `flock`-backed liveness detection, exponential backoff on rapid failures, webhook notifications (Feishu / DingTalk / Slack / Discord / JSON), and optional `--on-ready` remote hook.
 
 ---
@@ -76,8 +77,11 @@ dswpilot stop <target>                 # Stop instance (interactive confirmation
 dswpilot ssh <target> [-- <cmd>]       # Direct SSH via proxyclient
 dswpilot gpu [targets...] [--json]     # Concurrent nvidia-smi overview across Running instances
 dswpilot tunnel <target> 6006 18888:8888  # One-command SSH port forwarding with conflict check
-dswpilot q <target>                    # Background auto-queuing until Running
+dswpilot q <target> --tend --tend-install  # Auto-queue + launch tend keep-warm once Running
 dswpilot q ls | logs -f | cancel       # Manage background queue workers
+dswpilot tend setup [targets...]       # Install & start tend remotely (auto mirror fallback)
+dswpilot tend status [targets...]      # Concurrent multi-node tend keep-warm & risk overview
+dswpilot tend up|stop|mode|tui         # Remote tend control & live Braille TUI attachment
 dswpilot ssh-config list|add|remove    # Manage dswpilot entries in ~/.ssh/config
 dswpilot proxyclient status|install    # Manage official proxyclient binary
 dswpilot profiles                      # List saved profiles (`-p <name>` to switch)
