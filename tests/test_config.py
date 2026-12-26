@@ -1,7 +1,6 @@
 """Unit tests for profile storage and synchronized 0600 proxyclient credentials."""
 from __future__ import annotations
 
-import json
 import os
 import stat
 from pathlib import Path
@@ -35,14 +34,13 @@ def test_save_and_load_profile_with_proxyclient_sync(
     assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(cred_path.stat().st_mode) == 0o600
 
-    # Verify official Aliyun proxyclient JSON schema.
-    pc_data = json.loads(cred_path.read_text(encoding="utf-8"))
-    assert pc_data == {
-        "accesskeyid": "LTAI5tExampleKey1234",
-        "accesskeysecret": "SuperSecretValue5678",
-        "regionid": "cn-beijing",
-        "ststoken": "",
-    }
+    # Verify official Aliyun proxyclient TOML schema (`proxyclient connect` parses TOML).
+    pc_text = cred_path.read_text(encoding="utf-8")
+    assert cred_path.name == "proxyclient.work.toml"
+    assert 'accesskeyid = "LTAI5tExampleKey1234"' in pc_text
+    assert 'accesskeysecret = "SuperSecretValue5678"' in pc_text
+    assert 'regionid = "cn-beijing"' in pc_text
+    assert 'ststoken = ""' in pc_text
 
     loaded = load_profile()
     assert loaded == prof

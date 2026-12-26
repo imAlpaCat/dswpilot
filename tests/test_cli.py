@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import builtins
-import json
 import shutil
 import stat
 from pathlib import Path
@@ -113,9 +112,9 @@ def test_connect_wizard_end_to_end(
     assert prof.workspace_id == "100001"
     assert Path(prof.default_identity_file).is_file()
 
-    pc_cred = tmp_path / "cfg" / "proxyclient.default.json"
+    pc_cred = tmp_path / "cfg" / "proxyclient.default.toml"
     assert stat.S_IMODE(pc_cred.stat().st_mode) == 0o600
-    assert json.loads(pc_cred.read_text(encoding="utf-8"))["accesskeyid"] == "LTAI5tWizardAK1234"
+    assert 'accesskeyid = "LTAI5tWizardAK1234"' in pc_cred.read_text(encoding="utf-8")
 
     managed = ssh_config.list_managed_hosts(tmp_path / "ssh" / "config")
     assert len(managed) == 1

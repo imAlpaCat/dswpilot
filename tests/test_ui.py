@@ -79,11 +79,23 @@ def test_raw_multi_menu_in_real_pty() -> None:
     os.close(slave_fd)
 
     try:
-        # Wait briefly for initial menu render, then press Down, Down, Space (check index 2), Enter.
         output = bytearray()
-        for step_bytes in (b"", b"\x1b[B", b"\x1b[B", b" ", b"\r"):
-            if step_bytes:
-                os.write(master_fd, step_bytes)
+        # Wait deterministically until the initial menu is fully rendered in raw mode.
+        for _ in range(60):
+            ready, _, _ = select.select([master_fd], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if chunk:
+                    output.extend(chunk)
+                    if b"node-c" in output:
+                        break
+
+        # Press Down, Down, Space (check index 2), Enter.
+        for step_bytes in (b"\x1b[B", b"\x1b[B", b" ", b"\r"):
+            os.write(master_fd, step_bytes)
             for _ in range(10):
                 ready, _, _ = select.select([master_fd], [], [], 0.05)
                 if not ready:

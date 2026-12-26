@@ -178,7 +178,7 @@ dswpilot profiles                      # 查看全部已保存账号配置（`-p
 本地机器 / 裸开发机 (Linux / macOS)
  ├── dswpilot CLI（纯 Python 3.10+ 标准库，零外部依赖）
  │    ├── aliyun_v3.py     ──▶ HTTPS V3 签名 ──▶ STS / AIWorkspace / PAI-DSW OpenAPI
- │    ├── config.py        ──▶ ~/.config/dswpilot/{config.json, proxyclient.<profile>.json} (0600)
+ │    ├── config.py        ──▶ ~/.config/dswpilot/{config.json, proxyclient.<profile>.toml} (0600)
  │    ├── ssh_keys.py      ──▶ 扫描/生成公私钥 + 远端 authorized_keys 三级部署
  │    ├── ssh_config.py    ──▶ ~/.ssh/config 标记块幂等维护 + 自动备份 (0600)
  │    └── queue_engine.py  ──▶ 原生后台守护进程 (~/.local/state/dswpilot/queues/)

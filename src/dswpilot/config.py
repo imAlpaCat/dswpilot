@@ -81,8 +81,8 @@ def mask_access_key(access_key_id: str) -> str:
     return f"{ak[:4]}****{ak[-4:]}"
 
 
-def write_secret_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
-    """Atomically write JSON with strict 0700 parent dir and 0600 file permissions."""
+def write_secret_text_atomic(path: Path, content: str) -> None:
+    """Atomically write sensitive text with strict 0700 parent dir and 0600 file permissions."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -90,8 +90,7 @@ def write_secret_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
@@ -99,6 +98,11 @@ def write_secret_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def write_secret_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
+    """Atomically write JSON with strict 0700 parent dir and 0600 file permissions."""
+    write_secret_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def verify_secret_file(path: Path) -> None:
@@ -144,21 +148,35 @@ def list_profiles() -> tuple[str, list[str]]:
     return current, sorted(str(k) for k in profiles)
 
 
-def sync_proxyclient_credentials(profile: ProfileConfig) -> Path:
-    """Write official Aliyun proxyclient JSON credential file with strict 0600 permissions.
+def format_proxyclient_toml(profile: ProfileConfig) -> str:
+    """Render official Aliyun `proxyclient connect` TOML credential format.
 
-    Official `proxyclient` (Viper-based) accepts `.json` files with keys:
-    `accesskeyid`, `accesskeysecret`, `regionid`, `ststoken`.
+    Note: `proxyclient connect -c <file>` always parses the credential file as TOML
+    regardless of filename extension. `json.dumps` produces valid TOML basic strings.
+    """
+    return (
+        f"accesskeyid = {json.dumps(profile.access_key_id)}\n"
+        f"accesskeysecret = {json.dumps(profile.access_key_secret)}\n"
+        f"regionid = {json.dumps(profile.region)}\n"
+        f"ststoken = {json.dumps(profile.sts_token)}\n"
+    )
+
+
+def sync_proxyclient_credentials(profile: ProfileConfig) -> Path:
+    """Write official Aliyun proxyclient TOML credential file with strict 0600 permissions.
+
     Unlike `proxyclient config` (which defaults to 0644), dswpilot enforces 0600.
+    Also updates any legacy `proxyclient.<profile>.json` file in-place with TOML so
+    existing `~/.ssh/config` entries written by v0.1.x–v0.2.0 work immediately.
     """
     cred_path = proxyclient_cred_file(profile.name)
-    payload = {
-        "accesskeyid": profile.access_key_id,
-        "accesskeysecret": profile.access_key_secret,
-        "regionid": profile.region,
-        "ststoken": profile.sts_token,
-    }
-    write_secret_json_atomic(cred_path, payload)
+    toml_text = format_proxyclient_toml(profile)
+    write_secret_text_atomic(cred_path, toml_text)
+
+    legacy_path = cred_path.with_suffix(".json")
+    if legacy_path.is_file():
+        write_secret_text_atomic(legacy_path, toml_text)
+
     return cred_path
 
 

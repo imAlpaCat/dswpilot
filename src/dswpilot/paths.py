@@ -52,7 +52,7 @@ def config_file() -> Path:
 
 def proxyclient_cred_file(profile: str) -> Path:
     safe = validate_profile_name(profile)
-    return config_dir() / f"proxyclient.{safe}.json"
+    return config_dir() / f"proxyclient.{safe}.toml"
 
 
 def managed_proxyclient_path() -> Path:

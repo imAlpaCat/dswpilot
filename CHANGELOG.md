@@ -4,6 +4,12 @@ All notable changes to `dswpilot` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+- Fixed `proxyclient connect` TOML credential parsing bug: `proxyclient connect -c <file>` always parses credentials as TOML regardless of extension. Switched synchronized credentials to `proxyclient.<profile>.toml` (`0600`) and automatically migrate existing legacy `.json` credential files in-place.
+- Made `test_raw_multi_menu_in_real_pty` wait deterministically for initial menu rendering before sending keystrokes.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
