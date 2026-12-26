@@ -8,11 +8,13 @@
 #   DSWPILOT_REPO         GitHub 仓库（默认：imAlpaCat/dswpilot）
 #   DSWPILOT_VERSION      发布版本 tag（默认：latest）
 #   DSWPILOT_INSTALL_DIR  安装目录（默认：~/.local/bin）
+#   DSWPILOT_GH_PROXY     可选：GitHub 下载加速/镜像前缀（如 https://ghfast.top/）
 set -euo pipefail
 
 REPO="${DSWPILOT_REPO:-imAlpaCat/dswpilot}"
 VERSION="${DSWPILOT_VERSION:-latest}"
 INSTALL_DIR="${DSWPILOT_INSTALL_DIR:-$HOME/.local/bin}"
+GH_PROXY="${DSWPILOT_GH_PROXY:-}"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "错误：运行 dswpilot 需要 python3（3.10 及以上版本）。" >&2
@@ -29,9 +31,15 @@ if sys.version_info < (3, 10):
 PY
 
 if [ "$VERSION" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  RAW_BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+  RAW_BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+if [ -n "$GH_PROXY" ]; then
+  BASE_URL="${GH_PROXY%/}/${RAW_BASE_URL}"
+else
+  BASE_URL="${RAW_BASE_URL}"
 fi
 
 TMP_DIR="$(mktemp -d)"

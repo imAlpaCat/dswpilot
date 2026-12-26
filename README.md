@@ -10,9 +10,15 @@
 **零外部依赖的阿里云 PAI-DSW 自动驾驶 CLI 工具。**
 
 在一台刚开出来的裸 Linux / macOS 开发机上，用一条命令走完保姆级向导：  
-**输入阿里云账号 → 自动发现工作空间与 4090 / GPU 实例 → 选择或生成 SSH 公私钥 → 远端写入公钥 → 询问并幂等写入 `~/.ssh/config` → 直接 `ssh` 连接**，同时内置无人值守后台自动排队抢卡。
+**输入阿里云账号 → 自动发现工作空间与 4090 / GPU 实例 → 选择或生成 SSH 公私钥 → 远端写入公钥 → 询问并幂等写入 `~/.ssh/config` → 直接 `ssh` 连接**，同时内置多机显存巡检（`dswpilot gpu`）、一键端口转发（`dswpilot tunnel`）与无人值守后台自动排队抢卡。
 
 无需安装 `aliyun` CLI、无需笨重 SDK、无需 VPC 内网打通或购买公网 NAT/EIP、无需跳板机。
+
+<p align="center">
+  <img src="docs/demo.svg" alt="dswpilot 终端演示" width="840"/>
+</p>
+
+> **平台支持**：完整支持 **Linux** 与 **macOS**（需要 Python 3.10+）；Windows 用户推荐在 **WSL2** 中使用。
 
 ---
 
@@ -34,6 +40,9 @@
   - `ProxyCommand` 默认使用 `env -u http_proxy ...` 屏蔽系统代理环境变量，避免阿里云网关建连被代理探测拖慢到 7–8 秒；
   - 默认建议全小写 SSH 别名，避免 OpenSSH `Host` 区分大小写导致的 `Could not resolve hostname` 踩坑；
   - 每次操作通过 `sts:GetCallerIdentity` 校验归属，绝不误操作他人实例。
+- **多卡日常运维利器**：
+  - `dswpilot gpu`：并发 SSH 检查全部运行中实例的 `nvidia-smi`，一屏汇总每张卡的型号、显存占用、利用率与空闲总数；
+  - `dswpilot tunnel <实例> 6006 18888:8888`：一键端口转发，自动检测本地端口冲突，访问 TensorBoard / Jupyter / WebUI 不用背 `ssh -N -L`。
 - **无人值守后台自动排队（`dswpilot q <实例名>`）**：
   - 原生独立守护进程 + `flock` 文件锁探活，无需依赖 `tmux` 或外部进程管理器；
   - 遇平台排队超时自动重排、连续快速失败自动指数退避（`1m → 2m → 5m → 10m`）、稳定排队 3 分钟后自动重置退避；
@@ -57,6 +66,8 @@ curl -fsSL https://raw.githubusercontent.com/imAlpaCat/dswpilot/main/scripts/ins
 chmod +x dswpilot.pyz
 mv dswpilot.pyz ~/.local/bin/dswpilot
 ```
+
+> **提示**：若目标服务器无法直连 GitHub，可在本地下载 `dswpilot.pyz` 后直接 `scp` 到服务器 `~/.local/bin/dswpilot`，或在执行 `install.sh` 前设置代理 / `DSWPILOT_GH_PROXY` 环境变量。`dswpilot` 运行本身直连阿里云，不需要翻墙代理。
 
 ### 方式二：使用 `uv` / `pipx` / `pip`
 
@@ -110,6 +121,8 @@ dswpilot events <实例名> [-n 20]       # 查看平台系统事件（定位启
 dswpilot start <实例名>                # 单次启动（幂等）
 dswpilot stop <实例名>                 # 交互确认后停止实例
 dswpilot ssh <实例名> [-- <远端命令>]  # 无需写 ~/.ssh/config 也可直接 SSH
+dswpilot gpu [实例1 实例2] [--json]    # 并发查看所有 Running 实例的 GPU 型号、显存与利用率
+dswpilot tunnel <实例名> 6006 18888:8888  # 一键本地端口转发（支持同时转发多个端口）
 
 # 后台持续自动排队
 dswpilot q <实例名>                    # 简写，等价于 dswpilot queue start <实例名>
@@ -189,6 +202,9 @@ python3 scripts/build_pyz.py
 python3 -m build
 ```
 
-## 开源协议
+## 文档与协议
 
-[MIT](LICENSE)
+- 变更记录：[CHANGELOG.md](CHANGELOG.md)
+- 安全策略：[SECURITY.md](SECURITY.md)
+- 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 开源协议：[MIT](LICENSE)

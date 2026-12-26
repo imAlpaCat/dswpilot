@@ -11,6 +11,12 @@
 
 Go from a bare Linux/macOS machine to passwordless `ssh` on your PAI-DSW GPU instances (4090 / A100 / H20, etc.) in one guided command — **no Alibaba Cloud CLI, no heavy SDKs, no VPC/NAT gateway, and no jump host required**.
 
+<p align="center">
+  <img src="docs/demo.svg" alt="dswpilot CLI preview" width="840"/>
+</p>
+
+> **Supported platforms**: Linux and macOS (Python 3.10+). On Windows, WSL2 is recommended.
+
 ---
 
 ## Highlights
@@ -68,6 +74,8 @@ dswpilot events <target> [-n 20]       # View recent PAI-DSW system events
 dswpilot start <target>                # Idempotent StartInstance
 dswpilot stop <target>                 # Stop instance (interactive confirmation)
 dswpilot ssh <target> [-- <cmd>]       # Direct SSH via proxyclient
+dswpilot gpu [targets...] [--json]     # Concurrent nvidia-smi overview across Running instances
+dswpilot tunnel <target> 6006 18888:8888  # One-command SSH port forwarding with conflict check
 dswpilot q <target>                    # Background auto-queuing until Running
 dswpilot q ls | logs -f | cancel       # Manage background queue workers
 dswpilot ssh-config list|add|remove    # Manage dswpilot entries in ~/.ssh/config

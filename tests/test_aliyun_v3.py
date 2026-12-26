@@ -120,3 +120,49 @@ def test_v3_empty_body_omits_optional_headers() -> None:
 def test_error_classification(status: int, code: str, expected_cls: type[Exception]) -> None:
     exc = _classify_api_error("ListInstances", status, code, "details")
     assert isinstance(exc, expected_cls)
+
+
+def test_idempotent_read_retries_once_but_writes_do_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dswpilot.aliyun_v3 import AliyunV3Client
+
+    client = AliyunV3Client(
+        access_key_id="LTAI5tTestId",
+        access_key_secret="TestSecret",
+        read_retries=1,
+        retry_delay=0.0,
+    )
+
+    calls = {"count": 0}
+
+    def flaky_once(self: AliyunV3Client, **kwargs: object) -> dict[str, object]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise TransientApiError("timed out")
+        return {"Success": True, "UserId": "123"}
+
+    monkeypatch.setattr(AliyunV3Client, "_request_once", flaky_once)
+
+    # Safe read (GetCallerIdentity / GET) retries once and succeeds.
+    reply = client.request(
+        host="sts.cn-beijing.aliyuncs.com",
+        method="POST",
+        path="/",
+        action="GetCallerIdentity",
+        version="2015-04-01",
+    )
+    assert reply["UserId"] == "123"
+    assert calls["count"] == 2
+
+    # Mutating write (StartInstance PUT) must NOT auto-retry.
+    calls["count"] = 0
+    with pytest.raises(TransientApiError):
+        client.request(
+            host="pai-dsw.cn-beijing.aliyuncs.com",
+            method="PUT",
+            path="/api/v2/instances/dsw-111/start",
+            action="StartInstance",
+            version="2022-01-01",
+        )
+    assert calls["count"] == 1

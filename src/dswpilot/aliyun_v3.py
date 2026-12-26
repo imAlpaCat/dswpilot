@@ -12,6 +12,7 @@ import http.client
 import json
 import secrets
 import ssl
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -190,9 +191,44 @@ class AliyunV3Client:
     access_key_secret: str
     sts_token: str = ""
     proxy: str = ""
-    timeout: float = 20.0
+    timeout: float = 12.0
+    read_retries: int = 1
+    retry_delay: float = 1.0
+
+    def _is_safe_to_retry(self, method: str, action: str) -> bool:
+        return method.upper() == "GET" or action == "GetCallerIdentity"
 
     def request(
+        self,
+        *,
+        host: str,
+        method: str,
+        path: str,
+        action: str,
+        version: str,
+        query: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        attempts = 1 + (self.read_retries if self._is_safe_to_retry(method, action) else 0)
+        for attempt in range(attempts):
+            try:
+                return self._request_once(
+                    host=host,
+                    method=method,
+                    path=path,
+                    action=action,
+                    version=version,
+                    query=query,
+                    json_body=json_body,
+                )
+            except TransientApiError:
+                if attempt + 1 >= attempts:
+                    raise
+                if self.retry_delay > 0:
+                    time.sleep(self.retry_delay)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _request_once(
         self,
         *,
         host: str,

@@ -68,7 +68,7 @@ class WorkspaceInfo:
 class DswApiClient:
     """Owner-scoped PAI-DSW OpenAPI wrapper backed by zero-dependency V3 signing."""
 
-    def __init__(self, profile: ProfileConfig, *, timeout: float = 20.0) -> None:
+    def __init__(self, profile: ProfileConfig, *, timeout: float = 12.0) -> None:
         self.profile = profile
         self.region = validate_region(profile.region)
         self.workspace_id = profile.workspace_id

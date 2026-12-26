@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 510" width="880" height="510" role="img" aria-label="dswpilot CLI terminal preview">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#11161d"/>
+      <stop offset="100%" stop-color="#0b0f14"/>
+    </linearGradient>
+    <style>
+      .t { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "PingFang SC", "Noto Sans Mono CJK SC", monospace; font-size: 13.5px; }
+      .b { font-weight: 700; }
+      .fg { fill: #e6edf3; }
+      .dim { fill: #7d8590; }
+      .cyan { fill: #39c5cf; }
+      .green { fill: #3fb950; }
+      .yellow { fill: #d29922; }
+      .blue { fill: #58a6ff; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="880" height="510" rx="12" fill="url(#bg)" stroke="#26303d" stroke-width="1"/>
+  <rect x="0" y="0" width="880" height="36" rx="12" fill="#161d26"/>
+  <rect x="0" y="24" width="880" height="12" fill="#161d26"/>
+  <line x1="0" y1="36" x2="880" y2="36" stroke="#26303d" stroke-width="1"/>
+
+  <circle cx="22" cy="18" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="18" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="18" r="5.5" fill="#27c93f"/>
+  <text x="440" y="22" text-anchor="middle" class="t dim">dswpilot — PAI-DSW CLI Autopilot (zero dependencies · 50 KiB)</text>
+
+  <!-- Command 1: dswpilot connect -->
+  <text x="24" y="64" class="t"><tspan class="green b">$</tspan> <tspan class="fg b">dswpilot connect</tspan></text>
+
+  <text x="24" y="92" class="t b"><tspan class="fg">━━ </tspan><tspan class="cyan">[2/5]</tspan><tspan class="fg"> 检查 / 安装官方 proxyclient ━━</tspan></text>
+  <text x="24" y="114" class="t"><tspan class="cyan">  下载中 </tspan><tspan class="fg">[████████████████████████] 100%   14.3 / 14.3 MB</tspan></text>
+  <text x="24" y="136" class="t"><tspan class="green">  ✔</tspan><tspan class="fg"> 已安装 proxyclient 至 ~/.local/share/dswpilot/bin/proxyclient（version 1.1.1）</tspan></text>
+
+  <text x="24" y="168" class="t b"><tspan class="fg">━━ </tspan><tspan class="cyan">[3/5]</tspan><tspan class="fg"> 选择目标 PAI-DSW 实例（支持自由多选） ━━</tspan></text>
+  <text x="24" y="190" class="t b fg">? 请选择要配置的实例</text>
+  <text x="24" y="212" class="t"><tspan class="cyan">  ❯</tspan> <tspan class="green">[✓]</tspan> <tspan class="fg b">gpu4090-a</tspan><tspan class="fg">        </tspan><tspan class="green">Running</tspan><tspan class="fg">     4x GeForce-4090     </tspan><tspan class="dim">dsw-a1b2c3d4e5f6</tspan></text>
+  <text x="24" y="234" class="t"><tspan class="fg">   </tspan> <tspan class="green">[✓]</tspan> <tspan class="fg">gpu4090-b        </tspan><tspan class="green">Running</tspan><tspan class="fg">     4x GeForce-4090     </tspan><tspan class="dim">dsw-g7h8i9j0k1l2</tspan></text>
+  <text x="24" y="256" class="t"><tspan class="fg">   </tspan> <tspan class="dim">[ ]</tspan> <tspan class="fg">dev-node         </tspan><tspan class="dim">Stopped</tspan><tspan class="fg">     1 GPU               </tspan><tspan class="dim">dsw-m3n4o5p6q7r8</tspan></text>
+  <text x="24" y="276" class="t dim">  ↑/↓ 移动 · Space 勾选 · a 全选/清空 · Enter 确认（已选 2 项）</text>
+
+  <text x="24" y="304" class="t"><tspan class="green">✔</tspan><tspan class="fg"> 已配置 2 台实例并写入 ~/.ssh/config：</tspan><tspan class="cyan">ssh gpu4090-a</tspan><tspan class="fg"> · </tspan><tspan class="cyan">ssh gpu4090-b</tspan></text>
+
+  <line x1="24" y1="322" x2="856" y2="322" stroke="#1f2937" stroke-width="1"/>
+
+  <!-- Command 2: dswpilot gpu -->
+  <text x="24" y="348" class="t"><tspan class="green b">$</tspan> <tspan class="fg b">dswpilot gpu</tspan></text>
+  <text x="24" y="372" class="t b fg">  实例名       卡号    型号                       显存占用                  利用率  状态</text>
+  <text x="24" y="390" class="t dim">  ───────────  ──────  ─────────────────────────  ────────────────────────  ──────  ────</text>
+  <text x="24" y="410" class="t"><tspan class="fg">  gpu4090-a    GPU 0   NVIDIA GeForce RTX 4090    0 / 46068 MiB (0%)        0%      </tspan><tspan class="green">空闲</tspan></text>
+  <text x="24" y="430" class="t"><tspan class="fg">  gpu4090-a    GPU 1   NVIDIA GeForce RTX 4090    18420 / 46068 MiB (40%)   82%     </tspan><tspan class="yellow">使用中</tspan></text>
+  <text x="24" y="450" class="t"><tspan class="fg">  gpu4090-b    GPU 0   NVIDIA GeForce RTX 4090    0 / 46068 MiB (0%)        0%      </tspan><tspan class="green">空闲</tspan></text>
+  <text x="24" y="476" class="t"><tspan class="fg">  汇总：2 台 Running 实例 · 共 8 张 GPU · </tspan><tspan class="green b">7 张空闲</tspan></text>
+</svg>

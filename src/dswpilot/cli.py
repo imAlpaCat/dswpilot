@@ -61,6 +61,12 @@ from dswpilot.queue_engine import (
     run_worker,
     spawn_background_worker,
 )
+from dswpilot.remote_ops import (
+    build_tunnel_ssh_argv,
+    check_local_port_available,
+    parse_port_specs,
+    probe_instances_gpus_concurrent,
+)
 from dswpilot.ssh_config import (
     SshHostEntry,
     has_unmanaged_host,
@@ -209,6 +215,31 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="可选远端执行命令（若命令含选项，请先写 `--` 再接命令）",
     )
+
+    # gpu
+    p_gpu = sub.add_parser("gpu", help="并发查看所有运行中实例的 GPU 型号、显存占用与利用率")
+    p_gpu.add_argument("targets", nargs="*", help="可选：只查指定实例（留空默认查全部 Running 实例）")
+    p_gpu.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    p_gpu.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    p_gpu.add_argument("--all", action="store_true", help="包含工作空间内全部可见 Running 实例")
+    p_gpu.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    # tunnel
+    p_tun = sub.add_parser(
+        "tunnel",
+        aliases=["forward"],
+        help="一键端口转发（如 TensorBoard / Jupyter：dswpilot tunnel <实例> 6006 18888:8888）",
+    )
+    p_tun.add_argument("target", help="实例名或 InstanceId")
+    p_tun.add_argument(
+        "ports",
+        nargs="+",
+        help="端口规格：PORT 或 LOCAL_PORT:REMOTE_PORT（可一次写多个，如 6006 18888:8888）",
+    )
+    p_tun.add_argument("--bind", default="127.0.0.1", help="本地监听地址（默认 127.0.0.1）")
+    p_tun.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
+    p_tun.add_argument("--user", default="root", help="远端用户名（默认 root）")
+    p_tun.add_argument("--all", action="store_true", help="允许连接工作空间内共享实例")
 
     # queue / q
     p_q = sub.add_parser(
@@ -1172,6 +1203,157 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_identity_for_ops(profile: ProfileConfig, explicit: str | None) -> Path | None:
+    if explicit:
+        return Path(explicit).expanduser()
+    if profile.default_identity_file:
+        cand = Path(profile.default_identity_file).expanduser()
+        if cand.is_file():
+            return cand
+    return None
+
+
+def cmd_gpu(args: argparse.Namespace) -> int:
+    profile = load_profile(args.profile)
+    pc = find_proxyclient(profile.proxyclient_path or None)
+    if not pc:
+        raise FatalApiError(
+            "未找到 proxyclient，请先运行 `dswpilot proxyclient install` 自动安装。"
+        )
+    cred_path = sync_proxyclient_credentials(profile)
+    client = DswApiClient(profile)
+    uid = client.get_caller_identity().user_id
+
+    targets: list[dict[str, Any]] = []
+    if args.targets:
+        for t in args.targets:
+            _, info = client.resolve_instance(t, owner_uid=uid, allow_shared=args.all)
+            if info.get("Status") != "Running":
+                ui.warn(f"跳过非 Running 实例：{info.get('InstanceName')}（{info.get('Status')}）")
+                continue
+            targets.append(info)
+    else:
+        rows, _ = client.list_instances(all_visible=args.all, owner_uid=uid)
+        targets = [r for r in rows if r.get("Status") == "Running"]
+
+    if not targets:
+        if args.json:
+            print(json.dumps({"nodes": [], "total_gpus": 0, "idle_gpus": 0}, ensure_ascii=False, indent=2))
+            return 0
+        print("当前没有处于 Running 状态的实例。")
+        return 0
+
+    key_path = _resolve_identity_for_ops(profile, args.identity)
+    if not args.json:
+        ui.info(f"正在并发探测 {len(targets)} 台 Running 实例的 GPU 状态...")
+
+    reports = probe_instances_gpus_concurrent(
+        targets,
+        region=profile.region,
+        proxyclient_bin=pc,
+        cred_path=cred_path,
+        identity_file=key_path,
+        user=args.user,
+    )
+
+    total_gpus = sum(len(r.gpus) for r in reports)
+    idle_gpus = sum(1 for r in reports for g in r.gpus if g.is_idle)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "region": profile.region,
+                    "workspace": profile.workspace_id,
+                    "total_nodes": len(reports),
+                    "total_gpus": total_gpus,
+                    "idle_gpus": idle_gpus,
+                    "nodes": [r.to_dict() for r in reports],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    table_rows: list[list[str]] = []
+    for rep in reports:
+        if rep.error:
+            table_rows.append([rep.instance_name, "-", "-", "-", "-", ui.yellow(rep.error)])
+            continue
+        for g in rep.gpus:
+            if g.mem_used_mib is not None and g.mem_total_mib:
+                pct = int(round(g.mem_used_mib * 100 / g.mem_total_mib))
+                mem_str = f"{g.mem_used_mib} / {g.mem_total_mib} MiB ({pct}%)"
+            else:
+                mem_str = "-"
+            util_str = f"{g.util_pct}%" if g.util_pct is not None else "-"
+            if g.is_idle:
+                badge = ui.green("空闲")
+            elif g.mem_total_mib and g.mem_used_mib and g.mem_used_mib / g.mem_total_mib >= 0.85:
+                badge = ui.red("高占用")
+            else:
+                badge = ui.yellow("使用中")
+            table_rows.append(
+                [rep.instance_name, f"GPU {g.index}", g.name, mem_str, util_str, badge]
+            )
+
+    print()
+    print(ui.render_table(["实例名", "卡号", "型号", "显存占用", "利用率", "状态"], table_rows))
+    print(
+        f"\n  汇总：{len(reports)} 台 Running 实例 · 共 {total_gpus} 张 GPU · "
+        f"{ui.green(f'{idle_gpus} 张空闲') if idle_gpus else ui.yellow('0 张空闲')}"
+    )
+    return 0
+
+
+def cmd_tunnel(args: argparse.Namespace) -> int:
+    profile = load_profile(args.profile)
+    pc = find_proxyclient(profile.proxyclient_path or None)
+    if not pc:
+        raise FatalApiError(
+            "未找到 proxyclient，请先运行 `dswpilot proxyclient install` 自动安装。"
+        )
+    forwards = parse_port_specs(args.ports)
+    for pf in forwards:
+        if not check_local_port_available(args.bind, pf.local_port):
+            raise FatalApiError(
+                f"本地端口 {args.bind}:{pf.local_port} 已被占用。"
+                f"可改用其他本地端口映射，例如：{pf.local_port + 1000}:{pf.remote_port}"
+            )
+
+    cred_path = sync_proxyclient_credentials(profile)
+    client = DswApiClient(profile)
+    _, info = client.resolve_instance(args.target, allow_shared=args.all)
+    iid = str(info["InstanceId"])
+    name = str(info.get("InstanceName") or iid)
+    status = str(info.get("Status") or "")
+    if status != "Running":
+        raise FatalApiError(f"{name}（{iid}）当前状态为 {status}，需等待 Running 后才能建立端口转发。")
+
+    key_path = _resolve_identity_for_ops(profile, args.identity)
+    argv = build_tunnel_ssh_argv(
+        proxyclient_bin=pc,
+        region=profile.region,
+        instance_id=iid,
+        cred_path=cred_path,
+        forwards=forwards,
+        bind_addr=args.bind,
+        identity_file=key_path,
+        user=args.user,
+    )
+
+    ui.heading(f"建立端口转发（{name} · {iid}）")
+    for pf in forwards:
+        print(
+            f"  {ui.green('●')} {ui.cyan(f'http://{args.bind}:{pf.local_port}')}"
+            f"  <──  {name}:127.0.0.1:{pf.remote_port}"
+        )
+    ui.info("隧道运行中，按 Ctrl+C 停止转发。")
+    _exec_binary("ssh", argv)
+    return 0
+
+
 def cmd_ssh(args: argparse.Namespace) -> int:
     profile = load_profile(args.profile)
     pc = find_proxyclient(profile.proxyclient_path or None)
@@ -1608,6 +1790,10 @@ def main(raw_argv: list[str] | None = None) -> int:
             return cmd_stop(args)
         if args.command == "ssh":
             return cmd_ssh(args)
+        if args.command == "gpu":
+            return cmd_gpu(args)
+        if args.command in ("tunnel", "forward"):
+            return cmd_tunnel(args)
         if args.command in ("queue", "q"):
             return cmd_queue(args)
         if args.command == "ssh-config":
