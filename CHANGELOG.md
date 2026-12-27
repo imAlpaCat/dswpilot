@@ -4,7 +4,7 @@ All notable changes to `dswpilot` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-27
 
 ### Added
 - **Dual-case SSH host aliases**: `connect` and `ssh-config add` now configure both original-case and lowercase aliases (e.g. `Host MyBox mybox`) in one managed block, with case-insensitive removal in `ssh-config remove`.
