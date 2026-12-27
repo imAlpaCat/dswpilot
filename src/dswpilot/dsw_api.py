@@ -387,13 +387,12 @@ def describe_instance_spec(info: dict[str, Any]) -> str:
         cpu = str(req.get("CPU") or "").strip()
         mem = _compact_memory(req.get("Memory"))
         if gpu and str(gpu) != "0":
-            if gpu_type:
-                return f"{gpu}x {gpu_type}"
+            base = f"{gpu}x {gpu_type}" if gpu_type else f"{gpu} GPU"
             if cpu and mem:
-                return f"{gpu} GPU ({cpu}C/{mem})"
+                return f"{base} ({cpu}C/{mem})"
             if cpu:
-                return f"{gpu} GPU ({cpu}C)"
-            return f"{gpu} GPU"
+                return f"{base} ({cpu}C)"
+            return base
         if cpu or mem:
             return f"{cpu or '?'}C / {mem or '?'}"
     ecs = str(info.get("EcsSpec") or "").strip()

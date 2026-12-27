@@ -764,7 +764,7 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
         labels = [
             f"{ui.pad_right(str(r.get('InstanceName') or '-'), 18)}  "
             f"{ui.pad_right(ui.format_status(str(r.get('Status') or '-')), 12)}  "
-            f"{ui.pad_right(describe_instance_spec(r), 18)}  "
+            f"{ui.pad_right(describe_instance_spec(r), 28)}  "
             f"{ui.dim(str(r.get('InstanceId') or ''))}"
             for r in rows
         ]

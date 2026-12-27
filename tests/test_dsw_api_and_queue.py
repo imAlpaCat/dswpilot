@@ -119,6 +119,12 @@ def test_describe_instance_spec() -> None:
     )
     assert (
         describe_instance_spec(
+            {"RequestedResource": {"GPU": "4", "GPUType": "GeForce-4090", "CPU": "56", "Memory": "400GB"}}
+        )
+        == "4x GeForce-4090 (56C/400G)"
+    )
+    assert (
+        describe_instance_spec(
             {"RequestedResource": {"GPU": "4", "CPU": "56", "Memory": "400GB"}}
         )
         == "4 GPU (56C/400G)"
