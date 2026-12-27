@@ -9,10 +9,15 @@ import pytest
 from dswpilot.errors import SshError
 from dswpilot.ssh_config import (
     SshHostEntry,
+    apply_ssh_config_plan,
+    find_matching_hosts,
     has_unmanaged_host,
     list_managed_hosts,
+    parse_aliases_input,
+    plan_ssh_host_change,
     remove_ssh_host,
     suggest_alias,
+    suggest_aliases,
     upsert_ssh_host,
     validate_alias,
 )
@@ -107,12 +112,26 @@ def test_ssh_config_handles_spaces_percent_and_host_equals(tmp_path: Path) -> No
     )
     action, _ = upsert_ssh_host(entry, config_path=cfg)
     assert action == "created"
-    # Second update exercises lambda-based re.sub even with unusual paths.
-    action2, _ = upsert_ssh_host(entry, config_path=cfg)
-    assert action2 == "updated"
+    # Identical re-run is a true no-op (`unchanged`).
+    action2, backup2 = upsert_ssh_host(entry, config_path=cfg)
+    assert action2 == "unchanged"
+    assert backup2 is None
+    # Updating instance_id replaces in place with unusual paths intact.
+    entry_v2 = SshHostEntry(
+        alias="gpu-space",
+        instance_id="dsw-space456",
+        region="cn-beijing",
+        proxyclient_bin=spaced_dir / "proxyclient",
+        cred_path=spaced_dir / "cred.json",
+        identity_file=spaced_dir / "id_ed25519",
+        known_hosts=spaced_dir / "known_hosts",
+    )
+    action3, _ = upsert_ssh_host(entry_v2, config_path=cfg)
+    assert action3 == "updated"
     text = cfg.read_text(encoding="utf-8")
     assert "%%100" in text
     assert 'IdentityFile "' in text
+    assert "dsw-space456" in text
 
     with pytest.raises(SshError):
         upsert_ssh_host(
@@ -126,3 +145,81 @@ def test_ssh_config_handles_spaces_percent_and_host_equals(tmp_path: Path) -> No
             ),
             config_path=cfg,
         )
+
+
+def test_dual_aliases_case_insensitive_conflict_and_diff_replace(tmp_path: Path) -> None:
+    assert suggest_aliases("GpuBoxA", "dsw-111") == ("GpuBoxA", "gpuboxa")
+    assert suggest_aliases("gpu-a", "dsw-111") == ("gpu-a",)
+    assert suggest_aliases("MyGPU 4090!", "dsw-abc") == ("MyGPU-4090", "mygpu-4090")
+    assert parse_aliases_input("FooBar", include_lowercase=True) == ("FooBar", "foobar")
+    assert parse_aliases_input("GpuBoxA gpuboxa", include_lowercase=True) == ("GpuBoxA", "gpuboxa")
+
+    cfg = tmp_path / "config"
+    cfg.write_text(
+        "Host bastion\n"
+        "    HostName 10.0.0.1\n\n"
+        "Host GpuBoxA\n"
+        "    HostName dsw-old111\n"
+        "    User root\n\n"
+        "Host GpuBoxB otherbox\n"
+        "    HostName dsw-old222\n"
+        "    User root\n",
+        encoding="utf-8",
+    )
+
+    # Case-insensitive match detects `Host GpuBoxA` when searching for `gpuboxa`.
+    assert has_unmanaged_host("gpuboxa", cfg) is True
+    hits = find_matching_hosts(["gpuboxa"], config_path=cfg)
+    assert len(hits) == 1
+    assert hits[0].managed is False
+    assert hits[0].tokens == ("GpuBoxA",)
+    assert hits[0].start_line == 4
+
+    entry = SshHostEntry(
+        alias="gpuboxa",
+        host_aliases=("GpuBoxA", "gpuboxa"),
+        instance_id="dsw-new111",
+        region="cn-beijing",
+        proxyclient_bin=tmp_path / "proxyclient",
+        cred_path=tmp_path / "proxyclient.default.toml",
+        identity_file=tmp_path / "id_ed25519",
+        known_hosts=tmp_path / "known_hosts",
+    )
+    plan = plan_ssh_host_change(entry, replace_unmanaged=True, config_path=cfg)
+    assert plan.action == "replaced"
+    assert len(plan.unmanaged_matches) == 1
+    diff_text = "\n".join(plan.diff_lines)
+    assert "-Host GpuBoxA" in diff_text
+    assert "+Host GpuBoxA gpuboxa" in diff_text
+    assert "+    HostName dsw-new111" in diff_text
+
+    op, backup = apply_ssh_config_plan(plan, config_path=cfg)
+    assert op == "replaced"
+    assert backup is not None and backup.is_file()
+    new_text = cfg.read_text(encoding="utf-8")
+    assert "Host bastion" in new_text
+    assert "Host GpuBoxA gpuboxa" in new_text
+    assert "dsw-old111" not in new_text
+
+    # Replacing a host from a multi-host unmanaged block preserves the sibling host (`otherbox`).
+    entry2 = SshHostEntry(
+        alias="gpuboxb",
+        host_aliases=("GpuBoxB", "gpuboxb"),
+        instance_id="dsw-new222",
+        region="cn-beijing",
+        proxyclient_bin=tmp_path / "proxyclient",
+        cred_path=tmp_path / "proxyclient.default.toml",
+        identity_file=tmp_path / "id_ed25519",
+        known_hosts=tmp_path / "known_hosts",
+    )
+    plan2 = plan_ssh_host_change(entry2, replace_unmanaged=True, config_path=cfg)
+    assert plan2.action == "replaced"
+    apply_ssh_config_plan(plan2, config_path=cfg)
+    final_text = cfg.read_text(encoding="utf-8")
+    assert "Host otherbox\n" in final_text
+    assert "Host GpuBoxB gpuboxb\n" in final_text
+
+    # Case-insensitive removal by original-case alias removes the managed block.
+    removed, _ = remove_ssh_host("GpuBoxA", config_path=cfg)
+    assert removed is True
+    assert [m["alias"] for m in list_managed_hosts(cfg)] == ["gpuboxb"]

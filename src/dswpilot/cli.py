@@ -66,12 +66,12 @@ from dswpilot.remote_ops import (
 )
 from dswpilot.ssh_config import (
     SshHostEntry,
-    has_unmanaged_host,
+    apply_ssh_config_plan,
     list_managed_hosts,
+    parse_aliases_input,
+    plan_ssh_host_change,
     remove_ssh_host,
-    suggest_alias,
-    upsert_ssh_host,
-    validate_alias,
+    suggest_aliases,
 )
 from dswpilot.tend_ops import (
     VALID_TEND_MODES,
@@ -79,6 +79,7 @@ from dswpilot.tend_ops import (
     build_remote_tend_stop_cmd,
     build_remote_tend_up_cmd,
     build_tend_tui_ssh_argv,
+    parse_tend_action_output,
     probe_instances_tend_concurrent,
     run_remote_tend_command,
     validate_tend_mirror,
@@ -307,6 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     q_worker.add_argument("--webhook", action="store_true")
     q_worker.add_argument("--webhook-url", default=None)
     q_worker.add_argument("--on-ready", default=None)
+    q_worker.add_argument("--on-ready-summary", default="")
 
     # tend (companion integration with imAlpaCat/tend)
     p_tend = sub.add_parser(
@@ -374,9 +376,14 @@ def build_parser() -> argparse.ArgumentParser:
     scsub = p_sc.add_subparsers(dest="scaction", required=True, metavar="操作")
     scsub.add_parser("list", aliases=["ls"], help="查看所有托管 Host 列表")
 
-    sc_add = scsub.add_parser("add", help="添加或更新指定实例的 Host 条目")
+    sc_add = scsub.add_parser("add", help="添加或更新指定实例的 Host 条目（默认同时配置原名与全小写）")
     sc_add.add_argument("target", help="实例名或 InstanceId")
-    sc_add.add_argument("--alias", default=None, help="自定义 SSH 别名")
+    sc_add.add_argument("--alias", default=None, help="自定义 SSH 别名（支持空格分隔多个）")
+    sc_add.add_argument(
+        "--replace",
+        action="store_true",
+        help="若 ~/.ssh/config 中存在非托管同名 Host（忽略大小写），直接按 diff 替换为托管块",
+    )
     sc_add.add_argument("-i", "--identity", default=None, help="指定 SSH 私钥路径")
     sc_add.add_argument("--user", default="root", help="SSH 用户名（默认 root）")
     sc_add.add_argument("--all", action="store_true", help="允许添加工作空间内共享实例")
@@ -827,6 +834,17 @@ def _compose_queue_on_ready(args: argparse.Namespace) -> str | None:
     return " && ".join(f"({p})" for p in parts) if len(parts) > 1 else parts[0]
 
 
+def _describe_queue_on_ready(args: argparse.Namespace) -> str:
+    bits: list[str] = []
+    if args.tend or args.tend_mode or args.tend_install or args.tend_mirror:
+        mode_s = f"，模式={args.tend_mode}" if args.tend_mode else ""
+        inst_s = "未安装自动安装，" if args.tend_install else "仅启动已安装，"
+        bits.append(f"自动拉起 tend（{inst_s}已运行幂等跳过{mode_s}）")
+    if args.on_ready:
+        bits.append("自定义 --on-ready 命令")
+    return "；".join(bits)
+
+
 def _resolve_running_targets(
     client: DswApiClient,
     uid: str,
@@ -966,8 +984,8 @@ def cmd_tend(args: argparse.Namespace) -> int:
                 timeout=120 if auto_install else 30,
             )
             if rc == 0:
-                summary = (out or "tend started").strip().splitlines()[-1]
-                ui.ok(f"{name}：{summary}")
+                act = parse_tend_action_output(out)
+                ui.ok(f"{name}：{act.describe()}")
             elif rc == 127:
                 failures += 1
                 ui.warn(f"{name} 未安装 tend（请运行 `dswpilot tend setup {name}` 或加 `--install`）。")
@@ -1001,8 +1019,10 @@ def cmd_tend(args: argparse.Namespace) -> int:
             )
             if rc == 0:
                 ui.ok(f"{name}：已停止 tend 守护进程")
+            elif rc == 3:
+                ui.info(f"{name}：tend 守护进程原本未运行，未做改动。")
             elif rc == 127:
-                ui.info(f"{name} 未安装 tend，跳过。")
+                ui.info(f"{name}：未安装 tend，未做改动。")
             else:
                 failures += 1
                 detail = (err or out or f"exit {rc}").strip().splitlines()[-1]
@@ -1077,6 +1097,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             return 0
 
         effective_on_ready = _compose_queue_on_ready(args)
+        on_ready_summary = _describe_queue_on_ready(args)
         if args.fg:
             return run_worker(
                 profile,
@@ -1088,6 +1109,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 enable_webhook=args.webhook or bool(args.webhook_url),
                 webhook_url=args.webhook_url,
                 on_ready=effective_on_ready,
+                on_ready_summary=on_ready_summary,
             )
 
         pid = spawn_background_worker(
@@ -1100,9 +1122,18 @@ def cmd_queue(args: argparse.Namespace) -> int:
             enable_webhook=args.webhook or bool(args.webhook_url),
             webhook_url=args.webhook_url,
             on_ready=effective_on_ready,
+            on_ready_summary=on_ready_summary,
         )
-        tend_note = " · 就绪后自动拉起 tend" if (args.tend or args.tend_mode or args.tend_install) else ""
-        ui.ok(f"已开启后台自动排队：{name}（{iid}，pid={pid}，当前状态={status}{tend_note}）")
+        has_tend = bool(args.tend or args.tend_mode or args.tend_install or args.tend_mirror)
+        ui.ok(f"已开启后台自动排队：{name}（{iid}，pid={pid}，当前状态={status}）")
+        ui.info(
+            "排上后自动行为：自动发公钥=否（已有公钥可直接免密，首次免密排上后运行 `dswpilot connect`）；"
+            + (
+                f"自动开 tend=是（{on_ready_summary}；需已免密）"
+                if has_tend
+                else "自动开 tend=否（可加 `--tend --tend-install` 自动拉起）"
+            )
+        )
         ui.info(f"查看状态：dswpilot q ls {name}")
         ui.info(f"实时日志：dswpilot q logs {name} -f")
         ui.info(f"取消排队：dswpilot q cancel {name}")
@@ -1122,6 +1153,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
             print(f"{name}（{iid}）· 实例实时状态: {info['Status']}")
             print(f"  排队状态  {format_queue_cell(st)} (pid={st.get('pid')})")
             print(f"  尝试次数  {st.get('attempts', 0)} · 轮询间隔={st.get('interval_secs', 60)}s")
+            on_ready_desc = str(st.get("on_ready_summary") or ("已配置 on-ready 回调" if st.get("on_ready") else "无"))
+            print(f"  排上动作  自动发公钥=否 · {on_ready_desc}")
             if st.get("note"):
                 print(f"  最近记录  {st['note']}")
             print(f"  日志文件  {log_path_for(iid)}")
@@ -1181,6 +1214,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             enable_webhook=args.webhook or bool(args.webhook_url),
             webhook_url=args.webhook_url,
             on_ready=args.on_ready,
+            on_ready_summary=args.on_ready_summary,
         )
 
     raise FatalApiError(f"未知的排队操作：{action}")
@@ -1194,10 +1228,15 @@ def cmd_ssh_config(args: argparse.Namespace) -> int:
             print(f"{ssh_config_file()} 中暂无由 dswpilot 托管的条目。")
             return 0
         rows = [
-            [e["alias"], e["instance_id"], e["region"], e["identity_file"] or "-"]
+            [
+                e.get("host_patterns") or e["alias"],
+                e["instance_id"],
+                e["region"],
+                e["identity_file"] or "-",
+            ]
             for e in entries
         ]
-        print(ui.render_table(["ALIAS", "INSTANCE_ID", "REGION", "IDENTITY_FILE"], rows))
+        print(ui.render_table(["HOST", "INSTANCE_ID", "REGION", "IDENTITY_FILE"], rows))
         return 0
 
     if action == "add":
@@ -1205,24 +1244,54 @@ def cmd_ssh_config(args: argparse.Namespace) -> int:
         _, info = ctx.client.resolve_instance(args.target, allow_shared=args.all)
         iid = str(info["InstanceId"])
         name = str(info.get("InstanceName") or iid)
-        alias = validate_alias(args.alias or suggest_alias(name, iid))
-        if has_unmanaged_host(alias):
-            ui.warn(
-                f"{ssh_config_file()} 中已存在非托管的 `Host {alias}`，OpenSSH 首次匹配优先可能会遮蔽新条目。"
-            )
-        op, backup = upsert_ssh_host(
-            SshHostEntry(
-                alias=alias,
-                instance_id=iid,
-                region=ctx.profile.region,
-                proxyclient_bin=ctx.proxyclient_bin,
-                cred_path=ctx.cred_path,
-                identity_file=ctx.identity_file,
-                user=args.user,
-            )
+        aliases = (
+            parse_aliases_input(args.alias, include_lowercase=True)
+            if args.alias
+            else suggest_aliases(name, iid)
         )
-        verb = "新增" if op == "created" else "更新"
-        ui.ok(f"已在 {ssh_config_file()} 中{verb} `Host {alias}` -> {iid}")
+        entry = SshHostEntry(
+            alias=aliases[-1].lower(),
+            host_aliases=aliases,
+            instance_id=iid,
+            region=ctx.profile.region,
+            proxyclient_bin=ctx.proxyclient_bin,
+            cred_path=ctx.cred_path,
+            identity_file=ctx.identity_file,
+            user=args.user,
+        )
+        cfg_path = ssh_config_file()
+        plan = plan_ssh_host_change(entry, replace_unmanaged=bool(args.replace), config_path=cfg_path)
+        if plan.unmanaged_matches and not args.replace:
+            replace_plan = plan_ssh_host_change(entry, replace_unmanaged=True, config_path=cfg_path)
+            hit_desc = "、".join(
+                f"第 L{m.start_line}-L{m.end_line} 行 `Host {' '.join(m.tokens)}`"
+                for m in plan.unmanaged_matches
+            )
+            ui.warn(f"{cfg_path} 中检测到非托管同名配置（忽略大小写）：{hit_desc}")
+            print("\n  若替换为托管块，预计修改（unified diff）：")
+            print(ui.render_unified_diff(replace_plan.diff_lines))
+            print()
+            if ui.is_interactive():
+                if ui.prompt_confirm("是否按上述 diff 替换为 dswpilot 托管配置？", default=True):
+                    plan = replace_plan
+                else:
+                    ui.info("已保留原 ~/.ssh/config，未做修改。")
+                    return 0
+            else:
+                raise FatalApiError(
+                    "检测到非托管同名 Host，为防止配置遮蔽已中止写入；确认按上述 diff 替换请加 `--replace`。"
+                )
+
+        if plan.action == "unchanged":
+            ui.ok(f"{cfg_path} 中的 `Host {' '.join(aliases)}` 已是最新配置，未做任何修改。")
+            return 0
+
+        if plan.diff_lines:
+            print(ui.render_unified_diff(plan.diff_lines))
+
+        op, backup = apply_ssh_config_plan(plan, config_path=cfg_path)
+        verbs = {"created": "新增", "updated": "更新", "replaced": "替换"}
+        ui.ok(f"已在 {cfg_path} 中{verbs.get(op, op)} `Host {' '.join(aliases)}` -> {iid}")
         if backup:
             ui.info(f"原配置已备份至 {backup}")
         return 0

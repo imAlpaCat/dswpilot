@@ -107,6 +107,21 @@ def test_connect_wizard_end_to_end(
         },
     )
     monkeypatch.setattr(wizard, "test_key_auth", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(
+        wizard,
+        "probe_instances_tend_concurrent",
+        lambda instances, **kwargs: [
+            TendNodeReport(
+                str(i.get("InstanceName") or i["InstanceId"]),
+                str(i["InstanceId"]),
+                None,
+                installed=False,
+                running=False,
+                error="未安装",
+            )
+            for i in instances
+        ],
+    )
 
     rc = cli.main(["connect", "--no-ssh"])
     assert rc == 0
@@ -124,10 +139,13 @@ def test_connect_wizard_end_to_end(
     managed = ssh_config.list_managed_hosts(tmp_path / "ssh" / "config")
     assert len(managed) == 1
     assert managed[0]["alias"] == "gpunodea"
+    assert managed[0]["host_patterns"] == "GpuNodeA gpunodea"
     assert managed[0]["instance_id"] == "dsw-test4090abc"
 
     out = capsys.readouterr().out
+    assert "ssh GpuNodeA" in out
     assert "ssh gpunodea" in out
+    assert "未对远端公钥做任何修改" in out
     assert "https://ram.console.aliyun.com/manage/ak" in out
     assert "WizardSecretKey5678" not in out
 
@@ -193,9 +211,8 @@ def test_connect_wizard_multi_select_instances(
             "",     # Default key path
             "",     # Default comment
             "y",    # Add all selected instances to ~/.ssh/config
-            "",     # Default alias for node A (`gpunodea`)
-            "",     # Default alias for node B (`gpunodeb`)
-            "n",    # Skip optional tend setup
+            "",     # Default aliases for node A (`GpuNodeA gpunodea`)
+            "",     # Default aliases for node B (`GpuNodeB gpunodeb`)
         ]
     )
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
@@ -231,17 +248,33 @@ def test_connect_wizard_multi_select_instances(
         lambda self, iid, uid, **kwargs: by_id[iid],
     )
     monkeypatch.setattr(wizard, "test_key_auth", lambda **kwargs: (True, "ok"))
+    monkeypatch.setattr(
+        wizard,
+        "probe_instances_tend_concurrent",
+        lambda instances, **kwargs: [
+            TendNodeReport(
+                str(i.get("InstanceName") or i["InstanceId"]),
+                str(i["InstanceId"]),
+                TendStatusInfo("0.1.1", "IDLE_WATCH", "SAFE", "minimal_cpu", 60, 28740, 28800, 1, 2),
+                installed=True,
+                running=True,
+            )
+            for i in instances
+        ],
+    )
 
     assert cli.main(["connect", "--no-ssh"]) == 0
 
     managed = ssh_config.list_managed_hosts(tmp_path / "ssh" / "config")
     assert [m["alias"] for m in managed] == ["gpunodea", "gpunodeb"]
+    assert [m["host_patterns"] for m in managed] == ["GpuNodeA gpunodea", "GpuNodeB gpunodeb"]
     assert [m["instance_id"] for m in managed] == ["dsw-multi001", "dsw-multi002"]
 
     out = capsys.readouterr().out
     assert "配置完成汇总" in out
-    assert "ssh gpunodea" in out
+    assert "ssh GpuNodeA" in out
     assert "ssh gpunodeb" in out
+    assert "所有已就绪实例的 tend 均已在运行，未做改动" in out
 
 
 def test_queue_tend_composes_on_ready_hook() -> None:
@@ -379,3 +412,75 @@ def test_ssh_config_list_and_remove_cli(
 
     assert cli.main(["ssh-config", "remove", "gpu-a"]) == 0
     assert ssh_config.list_managed_hosts() == []
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+def test_connect_wizard_stopped_queue_reports_pubkey_and_tend_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_saved_env(tmp_path, monkeypatch)
+    ssh_dir = tmp_path / "ssh"
+    ssh_dir.mkdir(mode=0o700)
+    (ssh_dir / "config").write_text(
+        "Host GpuBoxA\n    HostName dsw-old000\n    User root\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cli.ui, "is_interactive", lambda: True)
+    inputs = iter(
+        [
+            "n",  # Keep existing profile
+            "1",  # Select stopped instance `GpuBoxA`
+            "y",  # Generate new ed25519 keypair
+            "",   # Default key path
+            "",   # Default comment
+            "1",  # Start background auto-queue
+            "y",  # Auto-enable tend on Running
+            "y",  # Configure ~/.ssh/config
+            "",   # Accept default `GpuBoxA gpuboxa`
+            "1",  # Replace unmanaged `Host GpuBoxA` per diff
+        ]
+    )
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
+
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_caller_identity",
+        lambda self: CallerIdentity("123456", "123456", "arn:ram::123", "RAMUser"),
+    )
+    row = {
+        "InstanceId": "dsw-stop001",
+        "InstanceName": "GpuBoxA",
+        "Status": "Stopped",
+        "UserId": "123456",
+        "WorkspaceId": "100001",
+        "RequestedResource": {"GPU": "4", "GPUType": "RTX 4090"},
+    }
+    monkeypatch.setattr(dsw_api.DswApiClient, "list_instances", lambda self, **kwargs: ([row], 1))
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_instance_verified",
+        lambda self, iid, uid, **kwargs: row,
+    )
+    spawned: dict[str, object] = {}
+
+    def _fake_spawn(**kwargs: object) -> int:
+        spawned.update(kwargs)
+        return 4242
+
+    monkeypatch.setattr(wizard, "spawn_background_worker", _fake_spawn)
+
+    assert cli.main(["connect", "--no-ssh"]) == 0
+    assert spawned.get("on_ready") is not None
+    assert "tend" in str(spawned.get("on_ready_summary") or "")
+
+    out = capsys.readouterr().out
+    assert "自动发公钥：否" in out
+    assert "自动开 tend：是" in out
+    assert "unified diff" in out
+    assert "-Host GpuBoxA" in out
+    assert "+Host GpuBoxA gpuboxa" in out
+
+    cfg_text = (ssh_dir / "config").read_text(encoding="utf-8")
+    assert "Host GpuBoxA gpuboxa" in cfg_text
+    assert "dsw-old000" not in cfg_text

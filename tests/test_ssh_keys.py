@@ -51,8 +51,8 @@ def test_remote_install_script_is_idempotent_and_injection_safe(tmp_path: Path) 
     env = dict(os.environ, HOME=str(fake_home))
     r1 = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
     r2 = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
-    assert "DSWPILOT_KEY_OK" in r1.stdout
-    assert "DSWPILOT_KEY_OK" in r2.stdout
+    assert "DSWPILOT_KEY_OK:ADDED" in r1.stdout
+    assert "DSWPILOT_KEY_OK:ALREADY_PRESENT" in r2.stdout
 
     auth_keys = fake_home / ".ssh" / "authorized_keys"
     assert stat.S_IMODE((fake_home / ".ssh").stat().st_mode) == 0o700

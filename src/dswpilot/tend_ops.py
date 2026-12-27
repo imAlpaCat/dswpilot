@@ -78,6 +78,32 @@ class TendNodeReport:
         }
 
 
+@dataclass(frozen=True)
+class TendActionResult:
+    install_state: str  # 'existing' | 'installed' | 'unknown'
+    daemon_state: str   # 'already_running' | 'started' | 'mode_updated' | 'unknown'
+    status: TendStatusInfo | None = None
+    detail: str = ""
+
+    def describe(self) -> str:
+        status_tail = ""
+        if self.status is not None:
+            ver_part = f"，v{self.status.version}" if self.status.version else ""
+            status_tail = f"（状态={self.status.state}，模式={self.status.mode}{ver_part}）"
+        if self.daemon_state == "already_running":
+            return f"已检测到远端 tend 已安装且正在运行{status_tail}，未做改动（幂等跳过）"
+        if self.daemon_state == "mode_updated":
+            detail_part = f"：{self.detail}" if self.detail else ""
+            return f"已检测到远端 tend 已在运行，已更新保活模式{detail_part}"
+        if self.daemon_state == "started":
+            if self.install_state == "installed":
+                return "已全新安装 tend 并启动保活守护进程"
+            if self.install_state == "existing":
+                return "已检测到远端已安装 tend（此前未运行），本次已启动守护进程"
+            return "已启动 tend 保活守护进程"
+        return self.detail or "tend 已就绪"
+
+
 def validate_tend_mode(mode: str) -> str:
     clean = mode.strip()
     if clean not in VALID_TEND_MODES:
@@ -126,26 +152,101 @@ def build_remote_tend_up_cmd(
     auto_install: bool = False,
     mirror: str | None = None,
 ) -> str:
-    """Build a remote command to start (and optionally install) `tend` on a DSW instance."""
+    """Build an idempotent remote command to check, install (optional), and start `tend`.
+
+    Emits structured `DSWPILOT_TEND_*` markers so the caller can report accurately
+    whether tend was already installed / already running (no-op) vs newly started.
+    """
+    clean_mode = validate_tend_mode(mode) if mode else None
     up_args = ["up"]
-    if mode:
-        up_args.extend(["--mode", validate_tend_mode(mode)])
+    if clean_mode:
+        up_args.extend(["--mode", clean_mode])
     if initial_pulse:
         up_args.append("--initial-pulse")
     up_tail = " ".join(shlex.quote(a) for a in up_args)
 
     if auto_install:
         install_cmd = build_remote_tend_install_cmd(mirror)
-        return (
+        locate_block = (
             f"{_FIND_TEND_SNIPPET}; "
-            f'if [ -z "$TEND_BIN" ]; then ({install_cmd}) && {_FIND_TEND_SNIPPET}; fi; '
-            'if [ -z "$TEND_BIN" ]; then echo "tend install failed" >&2; exit 127; fi; '
-            f'"$TEND_BIN" {up_tail}'
+            'if [ -n "$TEND_BIN" ]; then echo DSWPILOT_TEND_INSTALL=existing; '
+            f'else ({install_cmd}) && {_FIND_TEND_SNIPPET} && echo DSWPILOT_TEND_INSTALL=installed; fi; '
+            'if [ -z "$TEND_BIN" ]; then echo "tend install failed" >&2; exit 127; fi'
         )
+    else:
+        locate_block = (
+            f"{_FIND_TEND_SNIPPET}; "
+            'if [ -z "$TEND_BIN" ]; then exit 127; fi; '
+            "echo DSWPILOT_TEND_INSTALL=existing"
+        )
+
+    if clean_mode:
+        mode_pat = shlex.quote(f'"mode"[[:space:]]*:[[:space:]]*"{clean_mode}"')
+        already_branch = (
+            f'if printf \'%s\' "$STATUS_JSON" | grep -Eq {mode_pat}; then '
+            "echo DSWPILOT_TEND_DAEMON=already_running; "
+            "echo DSWPILOT_TEND_STATUS_BEGIN; printf '%s\\n' \"$STATUS_JSON\"; echo DSWPILOT_TEND_STATUS_END; "
+            "else "
+            f'"$TEND_BIN" mode {shlex.quote(clean_mode)} && echo DSWPILOT_TEND_DAEMON=mode_updated; '
+            "fi"
+        )
+    else:
+        already_branch = (
+            "echo DSWPILOT_TEND_DAEMON=already_running; "
+            "echo DSWPILOT_TEND_STATUS_BEGIN; printf '%s\\n' \"$STATUS_JSON\"; echo DSWPILOT_TEND_STATUS_END"
+        )
+
     return (
-        f"{_FIND_TEND_SNIPPET}; "
-        'if [ -z "$TEND_BIN" ]; then exit 127; fi; '
-        f'"$TEND_BIN" {up_tail}'
+        f"{locate_block}; "
+        'if STATUS_JSON=$("$TEND_BIN" status --json 2>/dev/null); then '
+        f"{already_branch}; "
+        "else "
+        f'"$TEND_BIN" {up_tail} && echo DSWPILOT_TEND_DAEMON=started; '
+        "fi"
+    )
+
+
+def parse_tend_action_output(stdout: str) -> TendActionResult:
+    """Parse structured `DSWPILOT_TEND_*` markers from `build_remote_tend_up_cmd` output."""
+    install_state = "unknown"
+    daemon_state = "unknown"
+    status_info: TendStatusInfo | None = None
+    in_status = False
+    status_buf: list[str] = []
+    plain_lines: list[str] = []
+
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if line == "DSWPILOT_TEND_STATUS_BEGIN":
+            in_status = True
+            status_buf = []
+            continue
+        if line == "DSWPILOT_TEND_STATUS_END":
+            in_status = False
+            if status_buf:
+                try:
+                    status_info = parse_tend_status_json("\n".join(status_buf))
+                except (ValueError, TypeError):
+                    status_info = None
+            continue
+        if in_status:
+            status_buf.append(raw)
+            continue
+        if line.startswith("DSWPILOT_TEND_INSTALL="):
+            install_state = line.split("=", 1)[1].strip() or "unknown"
+            continue
+        if line.startswith("DSWPILOT_TEND_DAEMON="):
+            daemon_state = line.split("=", 1)[1].strip() or "unknown"
+            continue
+        if line:
+            plain_lines.append(line)
+
+    detail = plain_lines[-1] if plain_lines else ""
+    return TendActionResult(
+        install_state=install_state,
+        daemon_state=daemon_state,
+        status=status_info,
+        detail=detail,
     )
 
 
@@ -276,7 +377,9 @@ def probe_single_instance_tend(
         lower = detail.lower()
         if "permission denied" in lower:
             err = "SSH 免密未就绪（请先运行 dswpilot connect）"
-        elif any(tok in lower for tok in ("not running", "no such file", "connection refused", "socket")):
+        elif rc == 3 or '"running":false' in lower or any(
+            tok in lower for tok in ("not running", "no such file", "connection refused", "socket")
+        ):
             return TendNodeReport(
                 instance_name=instance_name,
                 instance_id=instance_id,

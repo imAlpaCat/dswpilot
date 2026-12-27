@@ -430,6 +430,7 @@ def spawn_background_worker(
     enable_webhook: bool,
     webhook_url: str | None,
     on_ready: str | None,
+    on_ready_summary: str = "",
     startup_timeout: float = 3.0,
 ) -> int:
     """Spawn a detached native Python daemon process and verify it starts cleanly."""
@@ -459,6 +460,8 @@ def spawn_background_worker(
         cmd.append("--webhook")
     if on_ready:
         cmd.extend(["--on-ready", on_ready])
+    if on_ready_summary:
+        cmd.extend(["--on-ready-summary", on_ready_summary])
 
     # Pass webhook URL via child env so secrets never appear in `ps aux` / cmdline.
     child_env = dict(os.environ)
@@ -529,6 +532,7 @@ def run_worker(
     enable_webhook: bool = False,
     webhook_url: str | None = None,
     on_ready: str | None = None,
+    on_ready_summary: str = "",
 ) -> int:
     iid = validate_instance_id(instance_id)
     qdir = queue_dir()
@@ -581,6 +585,7 @@ def run_worker(
                 "max_hours": tracker.max_hours,
                 "webhook": enable_webhook,
                 "on_ready": bool(on_ready),
+                "on_ready_summary": on_ready_summary or ("自定义 on-ready 命令" if on_ready else ""),
                 "note": note,
             },
         )

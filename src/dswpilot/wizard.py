@@ -44,11 +44,13 @@ from dswpilot.queue_engine import (
     spawn_background_worker,
 )
 from dswpilot.ssh_config import (
+    HostBlockMatch,
     SshHostEntry,
-    has_unmanaged_host,
-    suggest_alias,
-    upsert_ssh_host,
-    validate_alias,
+    apply_ssh_config_plan,
+    find_matching_hosts,
+    parse_aliases_input,
+    plan_ssh_host_change,
+    suggest_aliases,
 )
 from dswpilot.ssh_keys import (
     KeyPairInfo,
@@ -59,7 +61,12 @@ from dswpilot.ssh_keys import (
     load_keypair_from_private,
     test_key_auth,
 )
-from dswpilot.tend_ops import build_remote_tend_up_cmd, run_remote_tend_command
+from dswpilot.tend_ops import (
+    build_remote_tend_up_cmd,
+    parse_tend_action_output,
+    probe_instances_tend_concurrent,
+    run_remote_tend_command,
+)
 
 AK_CONSOLE_URL = "https://ram.console.aliyun.com/manage/ak"
 
@@ -339,12 +346,16 @@ def provision_remote_key_interactive(
     proxyclient_bin: Path,
     cred_path: Path,
     keypair: KeyPairInfo,
-) -> bool:
+) -> tuple[bool, str]:
+    """Verify/provision SSH public key on a running instance.
+
+    Returns (verified, key_status) where key_status is 'already_present' | 'added' | 'skipped'.
+    """
     iid = str(instance_info["InstanceId"])
     name = str(instance_info.get("InstanceName") or iid)
 
     ui.heading(f"远端公钥校验与写入（{name}）")
-    ui.info("正在测试所选私钥是否已能免密 SSH 登录远端实例...")
+    ui.info(f"正在检测远端是否已配置公钥（{keypair.public_key.name}）...")
     auth_ok, auth_msg = test_key_auth(
         proxyclient_bin=proxyclient_bin,
         region=profile.region,
@@ -353,12 +364,14 @@ def provision_remote_key_interactive(
         identity_file=keypair.private_key,
     )
     if auth_ok:
-        ui.ok("所选私钥已可直接免密 SSH 登录远端实例！")
-        return True
+        ui.ok(
+            f"已检测到远端存在当前公钥（{keypair.public_key.name}），免密 SSH 登录正常，未对远端公钥做任何修改。"
+        )
+        return True, "already_present"
 
-    ui.warn(f"远端实例尚未接受该公钥（{auth_msg}）。")
+    ui.warn(f"远端实例尚未检测到该公钥（{auth_msg}）。")
     if not ui.prompt_confirm("是否现在把这把公钥写入远端实例？", default=True):
-        return False
+        return False, "skipped"
 
     other_keys = [
         kp for kp in discover_local_keypairs() if kp.private_key != keypair.private_key
@@ -395,7 +408,10 @@ def provision_remote_key_interactive(
                 interactive=interactive_auth,
             )
             if ok_flag:
-                ui.ok("远端 ~/.ssh/authorized_keys 已更新，正在复测新私钥免密登录...")
+                if msg == "already_present":
+                    ui.ok("检测到远端 ~/.ssh/authorized_keys 已包含该公钥，未做重复写入，正在复测免密登录...")
+                else:
+                    ui.ok("已将公钥追加写入远端 ~/.ssh/authorized_keys（幂等写入），正在复测免密登录...")
                 retest_ok, retest_msg = test_key_auth(
                     proxyclient_bin=proxyclient_bin,
                     region=profile.region,
@@ -404,8 +420,9 @@ def provision_remote_key_interactive(
                     identity_file=keypair.private_key,
                 )
                 if retest_ok:
+                    status_tag = "already_present" if msg == "already_present" else "added"
                     ui.ok("验收通过！现在已可使用所选私钥免密 SSH 登录。")
-                    return True
+                    return True, status_tag
                 ui.warn(f"公钥已写入，但复测仍未通过：{retest_msg}")
             else:
                 ui.warn(f"SSH 写入未成功：{msg}")
@@ -437,7 +454,7 @@ def provision_remote_key_interactive(
                 )
                 if retest_ok:
                     ui.ok("验收通过！现在已可免密 SSH 登录。")
-                    return True
+                    return True, "added"
                 ui.warn(f"暂未生效（{retest_msg}）；部分实例通过 API 更新公钥后需重启生效。")
 
         elif choice == 2:
@@ -458,11 +475,138 @@ def provision_remote_key_interactive(
             )
             if retest_ok:
                 ui.ok("验收通过！现在已可使用所选私钥免密 SSH 登录。")
-                return True
+                return True, "added"
             ui.warn(f"验收暂未通过：{retest_msg}（请确认命令已在目标实例终端执行成功）")
 
         else:
-            return False
+            return False, "skipped"
+
+
+def _describe_host_matches(matches: tuple[HostBlockMatch, ...]) -> str:
+    parts = []
+    for m in matches:
+        kind = "托管" if m.managed else "已有手写"
+        toks = " ".join(m.tokens)
+        parts.append(f"第 L{m.start_line}-L{m.end_line} 行（{kind} `Host {toks}`）")
+    return "、".join(parts)
+
+
+def _configure_ssh_host_interactive(
+    *,
+    name: str,
+    iid: str,
+    region: str,
+    proxyclient_bin: Path,
+    cred_path: Path,
+    identity_file: Path,
+    default_aliases: tuple[str, ...],
+    show_backup_note: bool,
+) -> tuple[tuple[str, ...], str]:
+    """Interactively configure ~/.ssh/config for one instance with case-insensitive diff preview.
+
+    Returns (effective_aliases, change_state) where change_state is
+    'created' | 'updated' | 'replaced' | 'unchanged' | 'kept_existing' | 'skipped'.
+    """
+    cfg_path = ssh_config_file()
+    existing_hits = find_matching_hosts(default_aliases, config_path=cfg_path)
+    if existing_hits:
+        ui.info(f"在 {cfg_path} 中自动检索到同名配置（忽略大小写）：{_describe_host_matches(tuple(existing_hits))}")
+
+    current_default = " ".join(default_aliases)
+    while True:
+        raw_alias = ui.prompt_text(
+            f"请输入 {name} 的 SSH 主机别名（默认同时配置原名与全小写，空格分隔）",
+            default=current_default,
+        )
+        try:
+            aliases = parse_aliases_input(raw_alias, include_lowercase=True)
+        except DswPilotError as exc:
+            ui.warn(str(exc))
+            continue
+
+        block_key = aliases[-1].lower()
+        entry = SshHostEntry(
+            alias=block_key,
+            host_aliases=aliases,
+            instance_id=iid,
+            region=region,
+            proxyclient_bin=proxyclient_bin,
+            cred_path=cred_path,
+            identity_file=identity_file,
+        )
+        probe_plan = plan_ssh_host_change(entry, replace_unmanaged=False, config_path=cfg_path)
+
+        if probe_plan.unmanaged_matches:
+            replace_plan = plan_ssh_host_change(entry, replace_unmanaged=True, config_path=cfg_path)
+            ui.warn(
+                f"在 {cfg_path} 检测到非托管同名配置（忽略大小写）："
+                f"{_describe_host_matches(probe_plan.unmanaged_matches)}。"
+            )
+            print("\n  计划修改内容（unified diff）：")
+            print(ui.render_unified_diff(replace_plan.diff_lines))
+            print()
+            action_idx, _ = ui.prompt_choice(
+                f"如何处理 {name} 在 {cfg_path} 中的同名配置？",
+                [
+                    "按上述 diff 替换为 dswpilot 托管配置（自动备份原文件，推荐）",
+                    "保留原 ~/.ssh/config 不修改（跳过此实例写入）",
+                    "另起不冲突的新别名",
+                ],
+                default_index=0,
+            )
+            if action_idx == 0:
+                op, backup = apply_ssh_config_plan(replace_plan, config_path=cfg_path)
+                ui.ok(f"已按 diff 替换 {cfg_path} 中的 `Host {' '.join(aliases)}`（权限 0600）")
+                if backup and show_backup_note:
+                    ui.info(f"原配置已自动备份至 {backup}")
+                return aliases, op
+            if action_idx == 1:
+                kept = probe_plan.unmanaged_matches[0].tokens
+                ui.info(f"已保留 {cfg_path} 原配置（`Host {' '.join(kept)}`），未做修改。")
+                return kept, "kept_existing"
+            current_default = f"{aliases[0]}-dsw {aliases[-1]}-dsw" if len(aliases) > 1 else f"{aliases[0]}-dsw"
+            continue
+
+        if probe_plan.action == "unchanged":
+            ui.ok(
+                f"检测到 {cfg_path} 中已有完全一致的 `Host {' '.join(aliases)}` 托管配置，未做任何修改。"
+            )
+            return aliases, "unchanged"
+
+        if probe_plan.action == "updated":
+            ui.info(
+                f"检测到 {cfg_path} 中已有托管配置（{_describe_host_matches(probe_plan.managed_matches)}），计划更新如下："
+            )
+            print()
+            print(ui.render_unified_diff(probe_plan.diff_lines))
+            print()
+            if not ui.prompt_confirm("是否按上述 diff 更新 ~/.ssh/config？", default=True):
+                ui.info("已保留原托管配置，未做修改。")
+                return probe_plan.managed_matches[0].tokens, "kept_existing"
+
+        op, backup = apply_ssh_config_plan(probe_plan, config_path=cfg_path)
+        verb = "新增" if op == "created" else "更新"
+        ui.ok(f"已在 {cfg_path} 中{verb} `Host {' '.join(aliases)}`（权限 0600）")
+        if backup and show_backup_note:
+            ui.info(f"原配置已自动备份至 {backup}")
+        return aliases, op
+
+
+def _print_queue_post_ready_notice(name: str, *, auto_tend: bool, already_running_queue: bool = False) -> None:
+    prefix = "当前排队任务" if already_running_queue else "排上进入 Running 后的自动行为"
+    ui.info(f"{prefix}（{name}）：")
+    print(
+        "    • 自动发公钥：否（实例未运行时无法 SSH 写入；若该实例此前已写过当前公钥，排上后可直接免密；"
+        f"否则排上后执行 `dswpilot connect {name}` 一键补写）"
+    )
+    if auto_tend:
+        print(
+            "    • 自动开 tend：是（排上后自动检测：已运行则幂等跳过，未安装则自动安装并启动；前提是该实例已免密）"
+        )
+    else:
+        print(
+            f"    • 自动开 tend：否（排上后可手动执行 `dswpilot tend setup {name}` 开启保活）"
+        )
 
 
 def _launch_ssh_result(
@@ -472,7 +616,7 @@ def _launch_ssh_result(
     cred_path: Path,
     keypair: KeyPairInfo,
 ) -> None:
-    alias = result.get("alias")
+    alias = result.get("primary_alias")
     argv = (
         ["ssh", str(alias)]
         if alias
@@ -582,7 +726,7 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
     if multi:
         ui.step_heading(5, 5, "远端公钥配置与写入 ~/.ssh/config")
         add_all_to_ssh_config = ui.prompt_confirm(
-            f"是否将这 {len(selected_infos)} 台实例全部添加到 {ssh_config_file()}？",
+            f"是否将这 {len(selected_infos)} 台实例全部检查/配置到 {ssh_config_file()}？",
             default=True,
         )
 
@@ -595,6 +739,7 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
         if multi:
             ui.heading(f"[{pos}/{len(selected_infos)}] 配置实例：{name}（{status} · {iid}）")
 
+        queued_auto_tend: bool | None = None
         if status != "Running":
             ui.warn(f"实例 {name}（{iid}）当前状态为 {status}，尚未 Running。")
             if status in STOPPED_STATES:
@@ -611,7 +756,26 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
                     existing_q = read_queue_state(iid)
                     if existing_q and existing_q.get("alive"):
                         ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
+                        queued_auto_tend = bool(existing_q.get("on_ready"))
+                        _print_queue_post_ready_notice(
+                            name, auto_tend=queued_auto_tend, already_running_queue=True
+                        )
                     else:
+                        auto_tend_on_ready = ui.prompt_confirm(
+                            f"{name} 排上进入 Running 后，是否自动检查并拉起远端 tend 保活"
+                            "（已运行幂等跳过，未安装自动安装；需该实例已有当前公钥）？",
+                            default=True,
+                        )
+                        on_ready_cmd = (
+                            build_remote_tend_up_cmd(initial_pulse=True, auto_install=True)
+                            if auto_tend_on_ready
+                            else None
+                        )
+                        on_ready_desc = (
+                            "自动检查并拉起 tend（未安装自动安装，已运行幂等跳过）"
+                            if auto_tend_on_ready
+                            else ""
+                        )
                         pid = spawn_background_worker(
                             profile_name=updated_profile.name,
                             instance_id=iid,
@@ -621,17 +785,41 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
                             max_hours=0.0,
                             enable_webhook=False,
                             webhook_url=None,
-                            on_ready=None,
+                            on_ready=on_ready_cmd,
+                            on_ready_summary=on_ready_desc,
                         )
+                        queued_auto_tend = auto_tend_on_ready
                         ui.ok(f"已开启后台自动排队：{name}（pid={pid}）")
+                        _print_queue_post_ready_notice(name, auto_tend=auto_tend_on_ready)
                     ui.info(f"查看实时日志：dswpilot q logs {name} -f")
                 elif action_idx == 1:
                     client.start_instance(iid)
                     ui.ok(f"{name} 的 StartInstance 启动请求已受理。")
+                    ui.info(
+                        f"提示：单次启动不会自动发公钥或启动 tend；待 {name} 进入 Running 后，运行 `dswpilot connect {name}` 即可补做检查。"
+                    )
+                else:
+                    ui.info(
+                        f"提示：跳过启动后不会自动发公钥或启动 tend；待 {name} 进入 Running 后可运行 `dswpilot connect {name}`。"
+                    )
+            else:
+                existing_q = read_queue_state(iid)
+                if existing_q and existing_q.get("alive"):
+                    queued_auto_tend = bool(existing_q.get("on_ready"))
+                    ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
+                    _print_queue_post_ready_notice(
+                        name, auto_tend=queued_auto_tend, already_running_queue=True
+                    )
+                else:
+                    ui.info(
+                        f"{name} 当前正处于 {status}；不会自动发公钥或启动 tend，"
+                        f"待进入 Running 后可运行 `dswpilot connect {name}` 自动完成公钥与 tend 检查。"
+                    )
 
         verified = False
+        key_status = "pending"
         if status == "Running":
-            verified = provision_remote_key_interactive(
+            verified, key_status = provision_remote_key_interactive(
                 client=client,
                 profile=updated_profile,
                 instance_info=info,
@@ -645,108 +833,154 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
             print(f"\n  待 {name} 进入 Running 后，如尚未写入公钥，可在 WebTerminal 执行：\n    {cmd}\n")
 
         if not multi:
-            ui.step_heading(5, 5, "写入 ~/.ssh/config（可选）")
-        chosen_alias: str | None = None
+            ui.step_heading(5, 5, "检查并写入 ~/.ssh/config（可选）")
+
+        chosen_aliases: tuple[str, ...] = ()
+        ssh_cfg_state = "skipped"
         should_add_ssh = (
             add_all_to_ssh_config
             if add_all_to_ssh_config is not None
             else ui.prompt_confirm(
-                f"是否将 {name}（{iid}）添加到 {ssh_config_file()}？", default=True
+                f"是否检查/配置 {name}（{iid}）到 {ssh_config_file()}？", default=True
             )
         )
         if should_add_ssh:
-            default_alias = (args.alias if not multi and args.alias else None) or suggest_alias(
-                name, iid
-            )
-            while True:
-                raw_alias = ui.prompt_text(
-                    f"请输入 {name} 的 SSH 别名（建议全小写）", default=default_alias
-                )
-                try:
-                    candidate = validate_alias(raw_alias)
-                except DswPilotError as exc:
-                    ui.warn(str(exc))
-                    continue
-                if has_unmanaged_host(candidate):
-                    ui.warn(
-                        f"{ssh_config_file()} 中已存在非托管的 `Host {candidate}`。"
-                        "OpenSSH 按首次匹配生效，末尾追加同名别名会被前面的配置遮蔽。"
-                    )
-                    if not ui.prompt_confirm(
-                        f"仍要使用别名 {candidate!r} 吗？（选 n 可另起别名）",
-                        default=False,
-                    ):
-                        default_alias = f"{candidate}-dsw"
-                        continue
-                chosen_alias = candidate
-                break
+            if not multi and args.alias:
+                default_aliases = parse_aliases_input(args.alias, include_lowercase=True)
+            else:
+                default_aliases = suggest_aliases(name, iid)
 
-            action, backup = upsert_ssh_host(
-                SshHostEntry(
-                    alias=chosen_alias,
-                    instance_id=iid,
-                    region=updated_profile.region,
-                    proxyclient_bin=proxyclient_bin,
-                    cred_path=cred_path,
-                    identity_file=keypair.private_key,
-                )
+            chosen_aliases, ssh_cfg_state = _configure_ssh_host_interactive(
+                name=name,
+                iid=iid,
+                region=updated_profile.region,
+                proxyclient_bin=proxyclient_bin,
+                cred_path=cred_path,
+                identity_file=keypair.private_key,
+                default_aliases=default_aliases,
+                show_backup_note=(pos == 1),
             )
-            verb = "新增" if action == "created" else "更新"
-            ui.ok(f"已在 {ssh_config_file()} 中{verb} `Host {chosen_alias}`（权限 0600）")
-            if backup and pos == 1:
-                ui.info(f"原配置已自动备份至 {backup}")
-            if not multi:
-                print(f"\n  以后随时可直接连接：\n    ssh {chosen_alias}\n")
+            if not multi and chosen_aliases:
+                cmds_preview = "  或  ".join(f"ssh {a}" for a in chosen_aliases)
+                print(f"\n  以后随时可直接连接：\n    {cmds_preview}\n")
 
+        primary_alias = chosen_aliases[-1] if chosen_aliases else None
         results.append(
             {
                 "name": name,
                 "iid": iid,
                 "status": status,
                 "verified": verified,
-                "alias": chosen_alias,
+                "key_status": key_status,
+                "aliases": chosen_aliases,
+                "primary_alias": primary_alias,
+                "ssh_cfg_state": ssh_cfg_state,
+                "queued_auto_tend": queued_auto_tend,
+                "info": info,
             }
         )
 
+    # Check & optionally set up `tend` idempotently on verified Running instances.
+    verified_running = [r for r in results if r["status"] == "Running" and r["verified"]]
+    if verified_running:
+        ui.heading("远端 tend 保活检测（防 PAI-DSW 空闲回收）")
+        ui.info(f"正在检测 {len(verified_running)} 台已免密实例的 tend 状态...")
+        tend_reports = probe_instances_tend_concurrent(
+            [r["info"] for r in verified_running],
+            region=updated_profile.region,
+            proxyclient_bin=proxyclient_bin,
+            cred_path=cred_path,
+            identity_file=keypair.private_key,
+        )
+        need_tend: list[tuple[dict[str, Any], bool]] = []
+        for r, rep in zip(verified_running, tend_reports, strict=True):
+            if rep.running and rep.status is not None:
+                st = rep.status
+                ver_str = f"，v{st.version}" if st.version else ""
+                ui.ok(
+                    f"{r['name']}：已检测到远端 tend 正在运行（状态={st.state}，模式={st.mode}{ver_str}），未做任何修改。"
+                )
+                r["tend_state"] = f"已运行（{st.mode}，未改动）"
+            elif rep.installed:
+                ui.info(f"{r['name']}：已检测到远端安装了 tend，但守护进程当前未运行。")
+                r["tend_state"] = "已安装未运行"
+                need_tend.append((r, False))
+            else:
+                ui.info(f"{r['name']}：远端尚未安装 tend。")
+                r["tend_state"] = "未安装"
+                need_tend.append((r, True))
+
+        if not need_tend:
+            ui.ok("所有已就绪实例的 tend 均已在运行，未做改动。")
+        else:
+            need_names = "、".join(r["name"] for r, _ in need_tend)
+            if ui.prompt_confirm(
+                f"是否为尚未开启 tend 的实例（{need_names}）安装/启动 tend 保活？",
+                default=False,
+            ):
+                tend_cmd = build_remote_tend_up_cmd(initial_pulse=True, auto_install=True)
+                for r, needs_install in need_tend:
+                    verb = "安装并启动" if needs_install else "启动"
+                    ui.info(f"正在 {r['name']} 上{verb} tend...")
+                    rc_t, out_t, err_t = run_remote_tend_command(
+                        instance_id=str(r["iid"]),
+                        region=updated_profile.region,
+                        proxyclient_bin=proxyclient_bin,
+                        cred_path=cred_path,
+                        remote_cmd=tend_cmd,
+                        identity_file=keypair.private_key,
+                        timeout=120,
+                    )
+                    if rc_t == 0:
+                        act = parse_tend_action_output(out_t)
+                        ui.ok(f"{r['name']}：{act.describe()}")
+                        r["tend_state"] = (
+                            "已运行（未改动）"
+                            if act.daemon_state == "already_running"
+                            else ("新安装并启动" if act.install_state == "installed" else "本次已启动")
+                        )
+                    else:
+                        detail = (err_t or out_t or f"exit {rc_t}").strip().splitlines()[-1]
+                        ui.warn(f"{r['name']} 启动 tend 未成功：{detail}")
+                        r["tend_state"] = "启动失败"
+
     if multi:
         ui.heading("配置完成汇总")
-        summary_rows = [
-            [
-                str(r["name"]),
-                ui.format_status(str(r["status"])),
-                ui.cyan(f"ssh {r['alias']}") if r["alias"] else ui.dim("(未写入 ~/.ssh/config)"),
-                ui.green("免密已验证")
-                if r["verified"]
-                else (ui.yellow("未验证") if r["status"] == "Running" else ui.dim("待运行")),
-            ]
-            for r in results
-        ]
-        print(ui.render_table(["实例名", "状态", "连接命令", "免密状态"], summary_rows))
-        print()
-
-    verified_running = [r for r in results if r["status"] == "Running" and r["verified"]]
-    if verified_running and ui.prompt_confirm(
-        "是否为已就绪的实例安装/开启 tend（防 PAI-DSW 空闲回收保活）？",
-        default=False,
-    ):
-        tend_cmd = build_remote_tend_up_cmd(initial_pulse=True, auto_install=True)
-        for r in verified_running:
-            ui.info(f"正在 {r['name']} 上检查并拉起 tend...")
-            rc_t, out_t, err_t = run_remote_tend_command(
-                instance_id=str(r["iid"]),
-                region=updated_profile.region,
-                proxyclient_bin=proxyclient_bin,
-                cred_path=cred_path,
-                remote_cmd=tend_cmd,
-                identity_file=keypair.private_key,
-                timeout=120,
-            )
-            if rc_t == 0:
-                last_line = (out_t or "tend running").strip().splitlines()[-1]
-                ui.ok(f"{r['name']}：{last_line}")
+        summary_rows = []
+        for r in results:
+            aliases_t: tuple[str, ...] = r["aliases"]
+            if aliases_t:
+                conn_cell = ui.cyan(" / ".join(f"ssh {a}" for a in aliases_t))
             else:
-                detail = (err_t or out_t or f"exit {rc_t}").strip().splitlines()[-1]
-                ui.warn(f"{r['name']} 启动 tend 未成功：{detail}")
+                conn_cell = ui.dim("(未写入 ~/.ssh/config)")
+
+            if r["key_status"] == "already_present":
+                key_cell = ui.green("远端已有公钥（未改动）")
+            elif r["key_status"] == "added":
+                key_cell = ui.green("免密已验证（本次写入）")
+            elif r["status"] == "Running":
+                key_cell = ui.yellow("未验证")
+            else:
+                q_tend = r.get("queued_auto_tend")
+                if q_tend is True:
+                    key_cell = ui.dim("排队中（不自动发公钥·排上开tend）")
+                elif q_tend is False:
+                    key_cell = ui.dim("排队中（不自动发公钥·不开tend）")
+                else:
+                    key_cell = ui.dim("待运行")
+
+            tend_cell = str(r.get("tend_state") or "-")
+            summary_rows.append(
+                [
+                    str(r["name"]),
+                    ui.format_status(str(r["status"])),
+                    conn_cell,
+                    key_cell,
+                    tend_cell,
+                ]
+            )
+        print(ui.render_table(["实例名", "状态", "连接命令", "公钥 / 排队", "tend 保活"], summary_rows))
+        print()
 
     running_results = [r for r in results if r["status"] == "Running"]
     if running_results and not args.no_ssh:
@@ -760,7 +994,7 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
         else:
             if ui.prompt_confirm("是否现在直接打开其中一台 Running 实例的 SSH 终端？", default=False):
                 opts = [
-                    f"{r['name']}  ({'ssh ' + r['alias'] if r['alias'] else r['iid']})"
+                    f"{r['name']}  ({'ssh ' + r['primary_alias'] if r['primary_alias'] else r['iid']})"
                     for r in running_results
                 ]
                 pick, _ = ui.prompt_choice("选择要立即登录的实例", opts, default_index=0)

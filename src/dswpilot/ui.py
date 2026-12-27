@@ -495,6 +495,23 @@ def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
+def render_unified_diff(diff_lines: Sequence[str], *, indent: str = "  ") -> str:
+    """Colorize unified diff lines for readable terminal review."""
+    rendered: list[str] = []
+    for line in diff_lines:
+        if line.startswith(("---", "+++")):
+            rendered.append(f"{indent}{dim(line)}")
+        elif line.startswith("@@"):
+            rendered.append(f"{indent}{cyan(line)}")
+        elif line.startswith("+"):
+            rendered.append(f"{indent}{green(line)}")
+        elif line.startswith("-"):
+            rendered.append(f"{indent}{red(line)}")
+        else:
+            rendered.append(f"{indent}{line}")
+    return "\n".join(rendered)
+
+
 def render_progress_bar(downloaded: int, total: int | None, *, width: int = 24) -> str:
     """Format a compact single-line download progress bar."""
     mb_done = downloaded / (1024 * 1024)

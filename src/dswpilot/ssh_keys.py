@@ -160,10 +160,12 @@ def build_remote_install_key_script(public_key_line: str) -> str:
         "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
         f"KEY=$(printf '%s' {shlex.quote(b64)} | base64 -d) && "
         "touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && "
-        '(grep -qxF -- "$KEY" ~/.ssh/authorized_keys || '
-        '{ [ ! -s ~/.ssh/authorized_keys ] || [ "$(tail -c1 ~/.ssh/authorized_keys | wc -l)" -eq 1 ] || printf "\\n" >> ~/.ssh/authorized_keys; '
-        'printf \'%s\\n\' "$KEY" >> ~/.ssh/authorized_keys; }) && '
-        "echo DSWPILOT_KEY_OK"
+        'if grep -qxF -- "$KEY" ~/.ssh/authorized_keys; then '
+        "echo DSWPILOT_KEY_OK:ALREADY_PRESENT; "
+        "else "
+        '[ ! -s ~/.ssh/authorized_keys ] || [ "$(tail -c1 ~/.ssh/authorized_keys | wc -l)" -eq 1 ] || printf "\\n" >> ~/.ssh/authorized_keys; '
+        'printf \'%s\\n\' "$KEY" >> ~/.ssh/authorized_keys && echo DSWPILOT_KEY_OK:ADDED; '
+        "fi"
     )
 
 
@@ -256,7 +258,7 @@ def install_key_via_ssh(
         if interactive:
             res_i = subprocess.run(argv, check=False)
             if res_i.returncode == 0:
-                return True, "Remote authorized_keys updated."
+                return True, "updated"
             return False, f"SSH key push exited with status {res_i.returncode}."
         res_b = subprocess.run(
             argv,
@@ -266,8 +268,12 @@ def install_key_via_ssh(
             timeout=30,
             check=False,
         )
-        if res_b.returncode == 0 and "DSWPILOT_KEY_OK" in res_b.stdout:
-            return True, "Remote authorized_keys updated."
+        if res_b.returncode == 0 and "DSWPILOT_KEY_OK:ALREADY_PRESENT" in res_b.stdout:
+            return True, "already_present"
+        if res_b.returncode == 0 and (
+            "DSWPILOT_KEY_OK:ADDED" in res_b.stdout or "DSWPILOT_KEY_OK" in res_b.stdout
+        ):
+            return True, "added"
         msg = (res_b.stderr or res_b.stdout or f"exit code {res_b.returncode}").strip()
         return False, msg.splitlines()[-1] if msg else f"exit code {res_b.returncode}"
     except subprocess.TimeoutExpired:
