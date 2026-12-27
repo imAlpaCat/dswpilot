@@ -21,6 +21,7 @@ from dswpilot.queue_engine import (
     format_duration,
     redact_url,
     resolve_worker_launch_prefix,
+    run_post_ready_ensure_key,
 )
 
 
@@ -193,3 +194,69 @@ def test_webhook_redaction_and_formats() -> None:
         build_webhook_payload("https://oapi.dingtalk.com/robot/send?access_token=abc", "running", "gpu1", "ready")
     )
     assert ding["msgtype"] == "text"
+
+
+def test_post_ready_ensure_key_detects_existing_and_bootstraps_missing(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from dswpilot import queue_engine
+    from dswpilot.ssh_keys import KeyPairInfo
+
+    p = Path(tmp_path)
+    monkeypatch.setenv("DSWPILOT_CONFIG_DIR", str(p / "cfg"))
+    fake_pc = p / "proxyclient"
+    fake_pc.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_pc.chmod(0o755)
+    monkeypatch.setenv("DSWPILOT_PROXYCLIENT", str(fake_pc))
+
+    pub_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl target@host"
+    target_priv = p / "id_target"
+    target_pub = p / "id_target.pub"
+    target_priv.write_text("PRIVATE", encoding="utf-8")
+    target_pub.write_text(pub_line + "\n", encoding="utf-8")
+
+    boot_priv = p / "id_boot"
+    boot_pub = p / "id_boot.pub"
+    boot_priv.write_text("PRIVATE", encoding="utf-8")
+    boot_pub.write_text(pub_line.replace("target@host", "boot@host") + "\n", encoding="utf-8")
+
+    profile = _dummy_profile()
+    client = DswApiClient(profile)
+
+    # Case 1: remote already accepts target key -> no modification.
+    monkeypatch.setattr(queue_engine, "test_key_auth", lambda **kw: (True, "ok"))
+    ok1, msg1 = run_post_ready_ensure_key(profile, client, "dsw-111", "123", target_priv)
+    assert ok1 is True
+    assert "未做修改" in msg1
+
+    # Case 2: target key denied initially -> auto-pushes via another local bootstrap key -> succeeds.
+    auth_calls = {"n": 0}
+
+    def fake_auth(**kw: Any) -> tuple[bool, str]:
+        auth_calls["n"] += 1
+        if auth_calls["n"] == 1:
+            return False, "root@dsw-111: Permission denied (publickey)."
+        return True, "ok"
+
+    monkeypatch.setattr(queue_engine, "test_key_auth", fake_auth)
+    monkeypatch.setattr(
+        queue_engine,
+        "discover_local_keypairs",
+        lambda: [
+            KeyPairInfo(boot_priv.resolve(), boot_pub.resolve(), "ssh-ed25519", pub_line, "boot@host"),
+            KeyPairInfo(target_priv.resolve(), target_pub.resolve(), "ssh-ed25519", pub_line, "target@host"),
+        ],
+    )
+    pushed_with: list[Path | None] = []
+
+    def fake_install(**kw: Any) -> tuple[bool, str]:
+        pushed_with.append(kw.get("bootstrap_identity_file"))
+        return True, "added"
+
+    monkeypatch.setattr(queue_engine, "install_key_via_ssh", fake_install)
+    ok2, msg2 = run_post_ready_ensure_key(profile, client, "dsw-111", "123", target_priv)
+    assert ok2 is True
+    assert "自动无损追加公钥" in msg2
+    assert pushed_with == [boot_priv.resolve()]

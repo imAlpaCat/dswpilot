@@ -435,6 +435,8 @@ def test_connect_wizard_stopped_queue_reports_pubkey_and_tend_behavior(
             "",   # Default key path
             "",   # Default comment
             "1",  # Start background auto-queue
+            "y",  # Auto-ensure SSH key on Running
+            "n",  # No OpenAPI key fallback
             "y",  # Auto-enable tend on Running
             "y",  # Configure ~/.ssh/config
             "",   # Accept default `GpuBoxA gpuboxa`
@@ -471,12 +473,13 @@ def test_connect_wizard_stopped_queue_reports_pubkey_and_tend_behavior(
     monkeypatch.setattr(wizard, "spawn_background_worker", _fake_spawn)
 
     assert cli.main(["connect", "--no-ssh"]) == 0
+    assert spawned.get("ensure_key_path") is not None
     assert spawned.get("on_ready") is not None
     assert "tend" in str(spawned.get("on_ready_summary") or "")
 
     out = capsys.readouterr().out
-    assert "自动发公钥：否" in out
-    assert "自动开 tend：是" in out
+    assert "自动检测/发公钥：是" in out
+    assert "自动检测/开 tend：是" in out
     assert "unified diff" in out
     assert "-Host GpuBoxA" in out
     assert "+Host GpuBoxA gpuboxa" in out
@@ -484,3 +487,70 @@ def test_connect_wizard_stopped_queue_reports_pubkey_and_tend_behavior(
     cfg_text = (ssh_dir / "config").read_text(encoding="utf-8")
     assert "Host GpuBoxA gpuboxa" in cfg_text
     assert "dsw-old000" not in cfg_text
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+def test_connect_wizard_upgrades_existing_queue_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_saved_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.ui, "is_interactive", lambda: True)
+    inputs = iter(
+        [
+            "n",  # Keep existing profile
+            "1",  # Select already-queuing instance
+            "y",  # Generate new ed25519 keypair
+            "",   # Default key path
+            "",   # Default comment
+            "y",  # Upgrade existing queue worker
+            "y",  # Enable auto-ensure SSH key
+            "n",  # No OpenAPI key fallback
+            "y",  # Enable auto-tend
+            "n",  # Skip ~/.ssh/config
+        ]
+    )
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_caller_identity",
+        lambda self: CallerIdentity("123456", "123456", "arn:ram::123", "RAMUser"),
+    )
+    row = {
+        "InstanceId": "dsw-queue001",
+        "InstanceName": "GpuBoxQ",
+        "Status": "Queuing",
+        "UserId": "123456",
+        "WorkspaceId": "100001",
+        "RequestedResource": {"GPU": "4", "GPUType": "RTX 4090"},
+    }
+    monkeypatch.setattr(dsw_api.DswApiClient, "list_instances", lambda self, **kwargs: ([row], 1))
+    monkeypatch.setattr(
+        dsw_api.DswApiClient,
+        "get_instance_verified",
+        lambda self, iid, uid, **kwargs: row,
+    )
+    monkeypatch.setattr(
+        wizard,
+        "read_queue_state",
+        lambda _iid: {
+            "alive": True,
+            "pid": 1111,
+            "attempts": 1,
+            "started_at": 1700000000.0,
+            "ensure_key": "",
+            "on_ready": False,
+        },
+    )
+    cancelled: list[str] = []
+    monkeypatch.setattr(wizard, "cancel_queue_worker", lambda iid: cancelled.append(iid) or True)
+    spawned: dict[str, object] = {}
+    monkeypatch.setattr(wizard, "spawn_background_worker", lambda **kw: spawned.update(kw) or 5555)
+
+    assert cli.main(["connect", "--no-ssh"]) == 0
+    assert cancelled == ["dsw-queue001"]
+    assert spawned.get("ensure_key_path") is not None
+    assert spawned.get("on_ready") is not None
+    out = capsys.readouterr().out
+    assert "已更新后台自动排队配置（云端排队未中断）" in out
+    assert "自动检测/发公钥：是" in out
+    assert "自动检测/开 tend：是" in out

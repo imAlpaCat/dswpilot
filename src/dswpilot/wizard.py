@@ -39,6 +39,7 @@ from dswpilot.proxyclient import (
     resolve_official_download_url,
 )
 from dswpilot.queue_engine import (
+    cancel_queue_worker,
     format_queue_cell,
     read_queue_state,
     spawn_background_worker,
@@ -592,21 +593,102 @@ def _configure_ssh_host_interactive(
         return aliases, op
 
 
-def _print_queue_post_ready_notice(name: str, *, auto_tend: bool, already_running_queue: bool = False) -> None:
+def _print_queue_post_ready_notice(
+    name: str,
+    *,
+    auto_key: bool,
+    auto_tend: bool,
+    api_key_fallback: bool = False,
+    already_running_queue: bool = False,
+) -> None:
     prefix = "当前排队任务" if already_running_queue else "排上进入 Running 后的自动行为"
     ui.info(f"{prefix}（{name}）：")
-    print(
-        "    • 自动发公钥：否（实例未运行时无法 SSH 写入；若该实例此前已写过当前公钥，排上后可直接免密；"
-        f"否则排上后执行 `dswpilot connect {name}` 一键补写）"
-    )
-    if auto_tend:
+    if auto_key:
+        fb_note = "；若无可用旧密钥则允许 OpenAPI 兜底写入" if api_key_fallback else ""
         print(
-            "    • 自动开 tend：是（排上后自动检测：已运行则幂等跳过，未安装则自动安装并启动；前提是该实例已免密）"
+            "    • 自动检测/发公钥：是（排上后自动校验免密，已存在则不改；缺失时自动通过本机其他可用私钥无损追加"
+            f"{fb_note}）"
         )
     else:
         print(
-            f"    • 自动开 tend：否（排上后可手动执行 `dswpilot tend setup {name}` 开启保活）"
+            f"    • 自动检测/发公钥：否（若尚未免密，排上后执行 `dswpilot connect {name}` 一键补写）"
         )
+    if auto_tend:
+        print(
+            "    • 自动检测/开 tend：是（排上后自动检测：已运行则幂等跳过，未安装则自动安装并启动）"
+        )
+    else:
+        print(
+            f"    • 自动检测/开 tend：否（排上后可手动执行 `dswpilot tend setup {name}` 开启保活）"
+        )
+
+
+def _prompt_and_spawn_queue_worker(
+    *,
+    profile: ProfileConfig,
+    iid: str,
+    uid: str,
+    name: str,
+    keypair: KeyPairInfo,
+    replace_existing: bool = False,
+) -> tuple[bool, bool]:
+    auto_key = ui.prompt_confirm(
+        f"{name} 排上进入 Running 后，是否自动检测并补写当前公钥（已存在则不改；缺失时自动用本机其他可用私钥无损追加）？",
+        default=True,
+    )
+    api_key_fallback = False
+    if auto_key:
+        other_keys = [
+            kp for kp in discover_local_keypairs() if kp.private_key != keypair.private_key
+        ]
+        if not other_keys:
+            api_key_fallback = ui.prompt_confirm(
+                "本机暂无其他旧私钥可用于 SSH 追加；若远端无此公钥，是否允许通过 OpenAPI 兜底写入（会覆盖控制台单个公钥）？",
+                default=False,
+            )
+
+    auto_tend = ui.prompt_confirm(
+        f"{name} 排上进入 Running 后，是否自动检测并拉起远端 tend 保活（已运行幂等跳过，未安装自动安装）？",
+        default=True,
+    )
+    on_ready_cmd = (
+        build_remote_tend_up_cmd(initial_pulse=True, auto_install=True)
+        if auto_tend
+        else None
+    )
+    on_ready_desc = (
+        "自动检测并拉起 tend（未安装自动安装，已运行幂等跳过）"
+        if auto_tend
+        else ""
+    )
+
+    if replace_existing:
+        cancel_queue_worker(iid)
+
+    pid = spawn_background_worker(
+        profile_name=profile.name,
+        instance_id=iid,
+        owner_uid=uid,
+        name=name,
+        interval_secs=60,
+        max_hours=0.0,
+        enable_webhook=False,
+        webhook_url=None,
+        on_ready=on_ready_cmd,
+        on_ready_summary=on_ready_desc,
+        ensure_key_path=keypair.private_key if auto_key else None,
+        allow_api_key_fallback=api_key_fallback,
+    )
+    verb = "已更新后台自动排队配置（云端排队未中断）" if replace_existing else "已开启后台自动排队"
+    ui.ok(f"{verb}：{name}（pid={pid}）")
+    _print_queue_post_ready_notice(
+        name,
+        auto_key=auto_key,
+        auto_tend=auto_tend,
+        api_key_fallback=api_key_fallback,
+    )
+    ui.info(f"查看实时日志：dswpilot q logs {name} -f")
+    return auto_key, auto_tend
 
 
 def _launch_ssh_result(
@@ -739,81 +821,95 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
         if multi:
             ui.heading(f"[{pos}/{len(selected_infos)}] 配置实例：{name}（{status} · {iid}）")
 
+        queued_auto_key: bool | None = None
         queued_auto_tend: bool | None = None
         if status != "Running":
             ui.warn(f"实例 {name}（{iid}）当前状态为 {status}，尚未 Running。")
-            if status in STOPPED_STATES:
+            existing_q = read_queue_state(iid)
+            if existing_q and existing_q.get("alive"):
+                queued_auto_key = bool(existing_q.get("ensure_key"))
+                queued_auto_tend = bool(existing_q.get("on_ready"))
+                ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
+                _print_queue_post_ready_notice(
+                    name,
+                    auto_key=queued_auto_key,
+                    auto_tend=queued_auto_tend,
+                    api_key_fallback=bool(existing_q.get("api_key_fallback")),
+                    already_running_queue=True,
+                )
+                if not (queued_auto_key and queued_auto_tend):
+                    if ui.prompt_confirm(
+                        f"是否立即升级 {name} 的排队任务，开启排上后自动检测/补写公钥与拉起 tend（仅平滑重启本地监听，不中断云端排队）？",
+                        default=True,
+                    ):
+                        queued_auto_key, queued_auto_tend = _prompt_and_spawn_queue_worker(
+                            profile=updated_profile,
+                            iid=iid,
+                            uid=uid,
+                            name=name,
+                            keypair=keypair,
+                            replace_existing=True,
+                        )
+                else:
+                    ui.info(f"查看实时日志：dswpilot q logs {name} -f")
+            elif status in STOPPED_STATES:
                 action_idx, _ = ui.prompt_choice(
                     f"如何处理未运行的实例 {name}？",
                     [
-                        "开启后台持续自动排队，直到 Running（GPU 紧张时推荐）",
+                        "开启后台持续自动排队，并在排上后自动配公钥 + 开 tend（推荐）",
                         "立即发起单次启动（StartInstance）",
                         "跳过启动，仅继续配置 ~/.ssh/config",
                     ],
                     default_index=0,
                 )
                 if action_idx == 0:
-                    existing_q = read_queue_state(iid)
-                    if existing_q and existing_q.get("alive"):
-                        ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
-                        queued_auto_tend = bool(existing_q.get("on_ready"))
-                        _print_queue_post_ready_notice(
-                            name, auto_tend=queued_auto_tend, already_running_queue=True
-                        )
-                    else:
-                        auto_tend_on_ready = ui.prompt_confirm(
-                            f"{name} 排上进入 Running 后，是否自动检查并拉起远端 tend 保活"
-                            "（已运行幂等跳过，未安装自动安装；需该实例已有当前公钥）？",
-                            default=True,
-                        )
-                        on_ready_cmd = (
-                            build_remote_tend_up_cmd(initial_pulse=True, auto_install=True)
-                            if auto_tend_on_ready
-                            else None
-                        )
-                        on_ready_desc = (
-                            "自动检查并拉起 tend（未安装自动安装，已运行幂等跳过）"
-                            if auto_tend_on_ready
-                            else ""
-                        )
-                        pid = spawn_background_worker(
-                            profile_name=updated_profile.name,
-                            instance_id=iid,
-                            owner_uid=uid,
-                            name=name,
-                            interval_secs=60,
-                            max_hours=0.0,
-                            enable_webhook=False,
-                            webhook_url=None,
-                            on_ready=on_ready_cmd,
-                            on_ready_summary=on_ready_desc,
-                        )
-                        queued_auto_tend = auto_tend_on_ready
-                        ui.ok(f"已开启后台自动排队：{name}（pid={pid}）")
-                        _print_queue_post_ready_notice(name, auto_tend=auto_tend_on_ready)
-                    ui.info(f"查看实时日志：dswpilot q logs {name} -f")
+                    queued_auto_key, queued_auto_tend = _prompt_and_spawn_queue_worker(
+                        profile=updated_profile,
+                        iid=iid,
+                        uid=uid,
+                        name=name,
+                        keypair=keypair,
+                        replace_existing=False,
+                    )
                 elif action_idx == 1:
                     client.start_instance(iid)
                     ui.ok(f"{name} 的 StartInstance 启动请求已受理。")
-                    ui.info(
-                        f"提示：单次启动不会自动发公钥或启动 tend；待 {name} 进入 Running 后，运行 `dswpilot connect {name}` 即可补做检查。"
-                    )
+                    if ui.prompt_confirm(
+                        f"是否开启后台监听，待 {name} 进入 Running 后自动检测/补写公钥并拉起 tend？",
+                        default=True,
+                    ):
+                        queued_auto_key, queued_auto_tend = _prompt_and_spawn_queue_worker(
+                            profile=updated_profile,
+                            iid=iid,
+                            uid=uid,
+                            name=name,
+                            keypair=keypair,
+                            replace_existing=False,
+                        )
+                    else:
+                        ui.info(
+                            f"提示：待 {name} 进入 Running 后，运行 `dswpilot connect {name}` 即可补做公钥与 tend 检查。"
+                        )
                 else:
                     ui.info(
                         f"提示：跳过启动后不会自动发公钥或启动 tend；待 {name} 进入 Running 后可运行 `dswpilot connect {name}`。"
                     )
             else:
-                existing_q = read_queue_state(iid)
-                if existing_q and existing_q.get("alive"):
-                    queued_auto_tend = bool(existing_q.get("on_ready"))
-                    ui.info(f"{name} 已在后台自动排队中（{format_queue_cell(existing_q)}）。")
-                    _print_queue_post_ready_notice(
-                        name, auto_tend=queued_auto_tend, already_running_queue=True
+                if ui.prompt_confirm(
+                    f"{name} 正在云端 {status} 中，是否启动后台监听（排上 Running 后自动检测/补写公钥并拉起 tend，遇排队超时自动续排）？",
+                    default=True,
+                ):
+                    queued_auto_key, queued_auto_tend = _prompt_and_spawn_queue_worker(
+                        profile=updated_profile,
+                        iid=iid,
+                        uid=uid,
+                        name=name,
+                        keypair=keypair,
+                        replace_existing=False,
                     )
                 else:
                     ui.info(
-                        f"{name} 当前正处于 {status}；不会自动发公钥或启动 tend，"
-                        f"待进入 Running 后可运行 `dswpilot connect {name}` 自动完成公钥与 tend 检查。"
+                        f"提示：未启动后台监听，不会自动发公钥或启动 tend；待进入 Running 后可运行 `dswpilot connect {name}`。"
                     )
 
         verified = False
@@ -875,6 +971,7 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
                 "aliases": chosen_aliases,
                 "primary_alias": primary_alias,
                 "ssh_cfg_state": ssh_cfg_state,
+                "queued_auto_key": queued_auto_key,
                 "queued_auto_tend": queued_auto_tend,
                 "info": info,
             }
@@ -961,11 +1058,16 @@ def run_connect_wizard(args: argparse.Namespace) -> int:
             elif r["status"] == "Running":
                 key_cell = ui.yellow("未验证")
             else:
+                q_key = r.get("queued_auto_key")
                 q_tend = r.get("queued_auto_tend")
-                if q_tend is True:
-                    key_cell = ui.dim("排队中（不自动发公钥·排上开tend）")
-                elif q_tend is False:
-                    key_cell = ui.dim("排队中（不自动发公钥·不开tend）")
+                if q_key is not None or q_tend is not None:
+                    q_bits = []
+                    if q_key:
+                        q_bits.append("排上查/发公钥")
+                    if q_tend:
+                        q_bits.append("排上开tend")
+                    q_desc = "+".join(q_bits) if q_bits else "仅排队"
+                    key_cell = ui.cyan(f"排队中（{q_desc}）")
                 else:
                     key_cell = ui.dim("待运行")
 

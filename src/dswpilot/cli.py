@@ -264,9 +264,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     q_start.add_argument("--on-ready", default=None, help="可选：实例 Running 后通过 SSH 在远端执行的命令")
     q_start.add_argument(
+        "--ensure-key",
+        action="store_true",
+        help="实例 Running 后自动校验免密；缺失时自动通过本机其他可用私钥无损追加公钥",
+    )
+    q_start.add_argument(
+        "--api-key-fallback",
+        action="store_true",
+        help="配合 --ensure-key 使用：无可用引导私钥时允许通过 OpenAPI 兜底写入公钥",
+    )
+    q_start.add_argument("-i", "--identity", default=None, help="指定 --ensure-key / --tend 使用的 SSH 私钥路径")
+    q_start.add_argument(
         "--tend",
         action="store_true",
-        help="实例 Running 后自动通过 SSH 拉起远端 tend 防空闲回收保活（tend up --initial-pulse）",
+        help="实例 Running 后自动通过 SSH 拉起远端 tend 防空闲回收保活（幂等）",
     )
     q_start.add_argument(
         "--tend-mode",
@@ -283,6 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--tend-mirror",
         default=None,
         help="配合 --tend-install 使用：自定义 GitHub 镜像前缀（如 https://gh-proxy.org/）",
+    )
+    q_start.add_argument(
+        "--update",
+        action="store_true",
+        help="若该实例已有后台排队进程，平滑重启本地监听以应用新配置（不中断云端排队）",
     )
     q_start.add_argument("--fg", action="store_true", help="在前台直接运行（不转入后台守护进程）")
 
@@ -309,6 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     q_worker.add_argument("--webhook-url", default=None)
     q_worker.add_argument("--on-ready", default=None)
     q_worker.add_argument("--on-ready-summary", default="")
+    q_worker.add_argument("--ensure-key", default=None)
+    q_worker.add_argument("--api-key-fallback", action="store_true")
 
     # tend (companion integration with imAlpaCat/tend)
     p_tend = sub.add_parser(
@@ -1091,10 +1109,24 @@ def cmd_queue(args: argparse.Namespace) -> int:
             ui.ok(f"{name}（{iid}）已在运行（Running），无需排队。")
             return 0
         existing = read_queue_state(iid)
+        replacing = False
         if existing and existing.get("alive"):
-            ui.info(f"{name}（{iid}）已在后台排队中（{format_queue_cell(existing)}）。")
-            ui.info(f"查看实时日志：dswpilot q logs {name} -f")
-            return 0
+            if args.update:
+                cancel_queue_worker(iid)
+                replacing = True
+            else:
+                ui.info(f"{name}（{iid}）已在后台排队中（{format_queue_cell(existing)}）。")
+                ui.info(f"查看实时日志：dswpilot q logs {name} -f（如需更新排上参数可加 `--update`）")
+                return 0
+
+        ensure_key_path: Path | None = None
+        if args.ensure_key or args.api_key_fallback:
+            raw_key = args.identity or profile.default_identity_file
+            if not raw_key:
+                raise FatalApiError(
+                    "启用 `--ensure-key` 需要指定 SSH 私钥（请传 `-i <私钥路径>` 或先运行 `dswpilot connect` 保存默认私钥）。"
+                )
+            ensure_key_path = Path(raw_key).expanduser()
 
         effective_on_ready = _compose_queue_on_ready(args)
         on_ready_summary = _describe_queue_on_ready(args)
@@ -1110,6 +1142,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 webhook_url=args.webhook_url,
                 on_ready=effective_on_ready,
                 on_ready_summary=on_ready_summary,
+                ensure_key_path=ensure_key_path,
+                allow_api_key_fallback=bool(args.api_key_fallback),
             )
 
         pid = spawn_background_worker(
@@ -1123,17 +1157,23 @@ def cmd_queue(args: argparse.Namespace) -> int:
             webhook_url=args.webhook_url,
             on_ready=effective_on_ready,
             on_ready_summary=on_ready_summary,
+            ensure_key_path=ensure_key_path,
+            allow_api_key_fallback=bool(args.api_key_fallback),
         )
         has_tend = bool(args.tend or args.tend_mode or args.tend_install or args.tend_mirror)
-        ui.ok(f"已开启后台自动排队：{name}（{iid}，pid={pid}，当前状态={status}）")
-        ui.info(
-            "排上后自动行为：自动发公钥=否（已有公钥可直接免密，首次免密排上后运行 `dswpilot connect`）；"
-            + (
-                f"自动开 tend=是（{on_ready_summary}；需已免密）"
-                if has_tend
-                else "自动开 tend=否（可加 `--tend --tend-install` 自动拉起）"
-            )
+        verb = "已更新后台自动排队（云端排队未中断）" if replacing else "已开启后台自动排队"
+        ui.ok(f"{verb}：{name}（{iid}，pid={pid}，当前状态={status}）")
+        key_note = (
+            f"自动检测/发公钥=是（{ensure_key_path.name}）"
+            if ensure_key_path is not None
+            else "自动检测/发公钥=否（可加 `--ensure-key` 开启）"
         )
+        tend_note = (
+            f"自动开 tend=是（{on_ready_summary}）"
+            if has_tend
+            else "自动开 tend=否（可加 `--tend --tend-install` 开启）"
+        )
+        ui.info(f"排上后自动行为：{key_note}；{tend_note}")
         ui.info(f"查看状态：dswpilot q ls {name}")
         ui.info(f"实时日志：dswpilot q logs {name} -f")
         ui.info(f"取消排队：dswpilot q cancel {name}")
@@ -1153,8 +1193,13 @@ def cmd_queue(args: argparse.Namespace) -> int:
             print(f"{name}（{iid}）· 实例实时状态: {info['Status']}")
             print(f"  排队状态  {format_queue_cell(st)} (pid={st.get('pid')})")
             print(f"  尝试次数  {st.get('attempts', 0)} · 轮询间隔={st.get('interval_secs', 60)}s")
-            on_ready_desc = str(st.get("on_ready_summary") or ("已配置 on-ready 回调" if st.get("on_ready") else "无"))
-            print(f"  排上动作  自动发公钥=否 · {on_ready_desc}")
+            ek = str(st.get("ensure_key") or "")
+            key_desc = f"自动检测/发公钥=是（{Path(ek).name}）" if ek else "自动检测/发公钥=否"
+            on_ready_desc = str(
+                st.get("on_ready_summary")
+                or ("已配置 on-ready 回调" if st.get("on_ready") else "自动开 tend=否")
+            )
+            print(f"  排上动作  {key_desc} · {on_ready_desc}")
             if st.get("note"):
                 print(f"  最近记录  {st['note']}")
             print(f"  日志文件  {log_path_for(iid)}")
@@ -1215,6 +1260,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
             webhook_url=args.webhook_url,
             on_ready=args.on_ready,
             on_ready_summary=args.on_ready_summary,
+            ensure_key_path=args.ensure_key,
+            allow_api_key_fallback=bool(args.api_key_fallback),
         )
 
     raise FatalApiError(f"未知的排队操作：{action}")
