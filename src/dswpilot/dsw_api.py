@@ -371,16 +371,29 @@ def select_instance_from_rows(target: str, rows: list[dict[str, Any]]) -> dict[s
     raise FatalApiError(f"Instance {target!r} not found (no instances in this scope).")
 
 
+def _compact_memory(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return re.sub(r"(?i)gb$", "G", text)
+
+
 def describe_instance_spec(info: dict[str, Any]) -> str:
     """Format a compact hardware summary (GPU count/type or ECS spec) from API metadata."""
     req = info.get("RequestedResource")
     if isinstance(req, dict):
         gpu = req.get("GPU")
         gpu_type = str(req.get("GPUType") or "").strip()
+        cpu = str(req.get("CPU") or "").strip()
+        mem = _compact_memory(req.get("Memory"))
         if gpu and str(gpu) != "0":
-            return f"{gpu}x {gpu_type}" if gpu_type else f"{gpu} GPU"
-        cpu = req.get("CPU")
-        mem = req.get("Memory")
+            if gpu_type:
+                return f"{gpu}x {gpu_type}"
+            if cpu and mem:
+                return f"{gpu} GPU ({cpu}C/{mem})"
+            if cpu:
+                return f"{gpu} GPU ({cpu}C)"
+            return f"{gpu} GPU"
         if cpu or mem:
             return f"{cpu or '?'}C / {mem or '?'}"
     ecs = str(info.get("EcsSpec") or "").strip()
