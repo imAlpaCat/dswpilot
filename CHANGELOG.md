@@ -4,6 +4,22 @@ All notable changes to `dswpilot` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Dual-case SSH host aliases**: `connect` and `ssh-config add` now configure both original-case and lowercase aliases (e.g. `Host MyBox mybox`) in one managed block, with case-insensitive removal in `ssh-config remove`.
+- **Case-insensitive `~/.ssh/config` conflict detection & colored unified diff**: automatically detects existing managed or hand-written `Host` blocks (ignoring case), prints a colorized unified diff, and lets users replace safely (preserving sibling hosts in multi-host blocks and creating `0600` backups), keep existing config, or choose a new alias (`--replace` for non-interactive `ssh-config add`).
+- **Post-queue auto-provisioning & live queue upgrades**:
+  - `dswpilot q <target> --ensure-key [--api-key-fallback]` automatically verifies SSH key access on `Running`, reports no-op when already present, or non-destructively appends the key via another local bootstrap key.
+  - `dswpilot q <target> --update` (and interactive prompts in `dswpilot connect`) smoothly reloads an active local queue watcher to enable post-ready auto-key and auto-`tend` without interrupting cloud queuing.
+- **Explicit idempotent status reporting**:
+  - Remote SSH key verification/installation explicitly distinguishes already-present (no-op) vs newly added.
+  - `tend` setup/up/stop and `connect` pre-probing are fully idempotent (recognizing `tend` exit code `3` when stopped, skipping redundant pulses when already running, and clearly reporting what changed vs stayed untouched).
+- **Consistent hardware spec summary**: `dswpilot ls` and `connect` now consistently display CPU and memory alongside GPU info (e.g. `4x GeForce-4090 (56C/400G)` / `4 GPU (56C/400G)`).
+
+### Changed
+- Extracted interactive onboarding wizards (`init` / `connect`) from `cli.py` into dedicated `wizard.py` and deduplicated SSH/proxyclient setup context.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

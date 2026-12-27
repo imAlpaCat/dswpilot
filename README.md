@@ -20,7 +20,7 @@
   <img src="docs/demo.svg" alt="dswpilot 终端交互与巡检预览" width="880"/>
 </p>
 
-`dswpilot` 仅依赖 Python 3.10+ 标准库，打包为单个约 **62 KiB** 的可执行 `.pyz` 文件。无需安装 `aliyun` CLI、无需笨重 SDK、无需配置 VPC / NAT / EIP 或跳板机，在一台刚开出来的裸开发机上，通过一条 `dswpilot connect` 即可完成账号校验、官方 `proxyclient` 安装、多实例自由选择、SSH 密钥部署与 `~/.ssh/config` 托管，并内置多机 GPU 巡检、端口转发、无人值守自动排队及 [`tend`](https://github.com/imAlpaCat/tend) 保活联动。
+`dswpilot` 仅依赖 Python 3.10+ 标准库，打包为单个约 **74 KiB** 的可执行 `.pyz` 文件。无需安装 `aliyun` CLI、无需笨重 SDK、无需配置 VPC / NAT / EIP 或跳板机，在一台刚开出来的裸开发机上，通过一条 `dswpilot connect` 即可完成账号校验、官方 `proxyclient` 安装、多实例自由选择、SSH 密钥幂等部署、双大小写 `~/.ssh/config` 冲突 diff 托管，并内置多机 GPU 巡检、端口转发、无人值守自动排队（含排上自动补公钥/开保活）及 [`tend`](https://github.com/imAlpaCat/tend) 幂等联动。
 
 > [!NOTE]
 > 完整支持 **Linux** 与 **macOS**（Python 3.10+）。Windows 用户推荐在 **WSL2** 中使用。
@@ -31,12 +31,12 @@
 
 | 痛点场景 | 传统手动流程 | 使用 `dswpilot` |
 |---|---|---|
-| **环境与依赖** | 安装 `aliyun` CLI 或几十个 Python SDK 依赖 | **0 第三方依赖**，单个 `62 KiB` `.pyz` 文件裸机直接运行 |
+| **环境与依赖** | 安装 `aliyun` CLI 或几十个 Python SDK 依赖 | **0 第三方依赖**，单个 `74 KiB` `.pyz` 文件裸机直接运行 |
 | **凭据与权限** | AccessKey 需在 API 与 `proxyclient` 重复填写；官方 `proxyclient config` 默认生成 `0644` 权限文件 | 登录一次自动同步 API 配置与 `proxyclient` TOML 凭据，严格原子落盘 **`0600`** |
 | **建连速度** | 开发机存在 `http_proxy` / `https_proxy` 时，官方 `proxyclient` 触发代理探测，建连拖慢至 7–8s | `ProxyCommand` 默认 `env -u ...` 绕过环境代理，阿里云网关 **~1s 直连** |
-| **多台 4090 配置** | 逐台查 `InstanceId`、手写 `~/.ssh/config`、逐台贴公钥、踩 OpenSSH `Host` 大小写坑 | `dswpilot connect` 原生方向键 + 空格多选，共享一把密钥、三级远端写公钥、标记块幂等写入 + 自动备份 |
-| **GPU 紧张抢卡** | 控制台反复手点启动，排队超时或夜里中断无人值守 | `dswpilot q <实例>` 独立守护进程 + `flock` 探活 + 指数退避 + 飞书/钉钉/Slack 通知 |
-| **抢到卡后防回收** | 半夜排上卡后空置数小时被 PAI-DSW 自动停机 | `dswpilot q <实例> --tend --tend-install` 就绪后自动部署并拉起 [`tend`](https://github.com/imAlpaCat/tend) 保活 |
+| **多台 4090 配置** | 逐台查 `InstanceId`、手写 `~/.ssh/config`、逐台贴公钥、踩 OpenSSH `Host` 大小写坑 | 方向键 + 空格多选、自动配**原名+全小写**别名、忽略大小写查重并展示彩色 **unified diff**、远端公钥与 `tend` 均幂等检测并明示无改动 |
+| **GPU 紧张抢卡** | 控制台反复手点启动，排队超时或夜里中断无人值守 | `dswpilot q <实例>` 独立守护进程 + `flock` 探活 + 指数退避 + 支持 `--update` 不中断云端排队热更新配置 |
+| **抢到卡后零值守交付** | 半夜排上卡后还要手动配公钥、开保活，空置数小时被 PAI-DSW 自动停机 | `dswpilot q <实例> --ensure-key --tend --tend-install` 排上后自动校验/无损追加公钥并幂等拉起 [`tend`](https://github.com/imAlpaCat/tend) 保活 |
 
 ---
 
@@ -83,11 +83,11 @@ dswpilot connect
 1. **账号与工作空间**：终端会提示 [AccessKey 管理入口](https://ram.console.aliyun.com/manage/ak)，隐藏输入 AK/SK 后通过 `sts:GetCallerIdentity` 校验身份，并自动拉取所在地域的 PAI 工作空间列表。
 2. **自动获取 `proxyclient`**：按当前架构匹配[阿里云官方文档](https://help.aliyun.com/zh/pai/connect-to-a-dsw-instance-over-ssh)中的官方下载直链，回车确认即自动下载（含进度条）、校验二进制并赋权。
 3. **自由单选 / 多选实例**：交互终端下用 `↑/↓` 移动、`Space` 勾选、`a` 全选、`Enter` 确认（非 TTY 或设 `DSWPILOT_PLAIN_UI=1` 时自动降级为 `1,2` / `1-3` / `all` 编号输入）。
-4. **公私钥与远端写入**：扫描 `~/.ssh/*.pub` 复用已有密钥或新建 `ed25519` 密钥对；若远端未免密，提供三级方案（已有 SSH 通道热追加 / `UpdateInstance` OpenAPI / WebTerminal 单行命令粘贴 + 回车自动验收）。
-5. **写入 `~/.ssh/config`**：确认后自动备份原文件至 `~/.ssh/config.dswpilot.bak`，以独立标记块幂等写入全小写别名，之后直接：
+4. **公私钥与远端幂等检测**：扫描 `~/.ssh/*.pub` 复用已有密钥或新建 `ed25519` 密钥对；先检测远端是否已存在该公钥（若已存在则明示「未做任何修改」）；缺失时提供三级写入方案（已有 SSH 通道无损追加 / `UpdateInstance` OpenAPI / WebTerminal 单行命令粘贴 + 回车验收）。若实例未运行，可就地开启或热升级后台排队，自动预约排上后的公钥校验与 `tend` 保活。
+5. **`~/.ssh/config` 查重、diff 与托管**：默认同时配置**原名与全小写别名**（如 `Host GpuBoxA gpuboxa`），自动忽略大小写检索已有配置并展示彩色 **unified diff**（支持按 diff 替换为托管块、保留原配置或另起别名，修改前自动备份至 `~/.ssh/config.dswpilot.bak`），之后原名和小写均可直接连接：
 
 ```bash
-ssh gpu4090-a
+ssh GpuBoxA   # 或 ssh gpuboxa
 ```
 
 `scp`、`rsync` 与 VS Code / Cursor Remote-SSH 均可直接使用该别名。
@@ -106,12 +106,15 @@ dswpilot gpu
 dswpilot tunnel gpu4090-a 6006 18888:8888
 ```
 
-### 2. 无人值守后台抢卡（含 Webhook 与就绪钩子）
+### 2. 无人值守后台抢卡（含排上自动配公钥、开 `tend` 与热升级）
 
 ```bash
-# 后台持续自动排队直至 Running；排到后发飞书/钉钉通知并自动拉起远端 tend 保活
+# 后台持续自动排队直至 Running；排到后自动校验/无损追加公钥、幂等拉起 tend 并发送通知
 export DSWPILOT_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-dswpilot q gpu4090-a --max-hours 8 --webhook --tend --tend-install
+dswpilot q gpu4090-a --max-hours 8 --ensure-key --tend --tend-install --webhook
+
+# 已在排队中？用 --update 平滑重启本地监听进程补上排上动作（绝不中断云端排队）
+dswpilot q gpu4090-a --ensure-key --tend --tend-install --update
 
 # 查看排队状态、实时日志，或只停排队脚本（绝不误停实例本身）
 dswpilot q ls
@@ -122,11 +125,12 @@ dswpilot q cancel gpu4090-a
 ### 3. 多账号与 `~/.ssh/config` 维护
 
 ```bash
-dswpilot profiles                        # 查看已保存账号配置
-dswpilot -p team-b ls                    # 临时切换 profile 查询
-dswpilot ssh-config list                 # 列出由 dswpilot 托管的 Host
-dswpilot ssh-config remove gpu4090-a     # 干净移除托管块，不触碰手写配置
-dswpilot doctor                          # 全面体检 Python / SSH / proxyclient / 权限 / 网络
+dswpilot profiles                           # 查看已保存账号配置
+dswpilot -p team-b ls                       # 临时切换 profile 查询
+dswpilot ssh-config list                    # 列出由 dswpilot 托管的 Host（含双大小写别名）
+dswpilot ssh-config add gpu4090-a           # 自动查重并展示 diff（非交互覆盖加 --replace）
+dswpilot ssh-config remove gpu4090-a        # 忽略大小写干净移除托管块，不触碰手写配置
+dswpilot doctor                             # 全面体检 Python / SSH / proxyclient / 权限 / 网络
 ```
 
 ---
@@ -175,9 +179,9 @@ dswpilot tend tui gpu4090-a
 | `dswpilot ssh <实例> [-- <命令>]` | 无需写 `~/.ssh/config` 直接经 `proxyclient` 登录或执行命令 |
 | `dswpilot gpu [实例...] [--json]` | 并发检查多台 Running 实例的 GPU 型号、显存占用与利用率 |
 | `dswpilot tunnel <实例> <端口...>` | 一键本地端口转发（`6006` 或 `16006:6006`） |
-| `dswpilot q <实例>` / `q ls` / `q logs -f` / `q cancel` | 无人值守后台自动排队（支持 `--tend`、`--webhook`、`--on-ready`） |
-| `dswpilot tend setup \| status \| up \| stop \| mode \| tui` | 远端 `tend` 一键部署、多机巡检、控制与 TUI 直连 |
-| `dswpilot ssh-config list \| add \| remove` | 幂等管理 `~/.ssh/config` 中的托管区块 |
+| `dswpilot q <实例>` / `q ls` / `q logs -f` / `q cancel` | 无人值守后台自动排队（支持 `--ensure-key`、`--tend`、`--webhook`、`--update`） |
+| `dswpilot tend setup \| status \| up \| stop \| mode \| tui` | 远端 `tend` 幂等部署、多机巡检、控制与 TUI 直连 |
+| `dswpilot ssh-config list \| add [--replace] \| remove` | 幂等管理 `~/.ssh/config` 托管区块（双大小写别名 + 忽略大小写 diff 查重） |
 | `dswpilot proxyclient status \| install [源]` | 检测或确认自动下载官方 `proxyclient` |
 | `dswpilot profiles` | 列出已保存账号配置（全局 `-p <name>` 切换） |
 
@@ -234,7 +238,7 @@ dswpilot tend tui gpu4090-a
 <summary><strong>常见问题（FAQ）</strong></summary>
 
 - **Q：执行 `ssh <别名>` 提示 `Could not resolve hostname`？**  
-  OpenSSH 的 `Host` 严格区分大小写。`dswpilot` 默认建议全小写别名，请核对 `dswpilot ssh-config list` 中的精确拼写。
+  OpenSSH 的 `Host` 严格区分大小写。`dswpilot` 默认会同时写入原名与全小写别名（如 `Host MyBox mybox`），并忽略大小写检测冲突；请用 `dswpilot ssh-config list` 核对当前托管的别名。
 - **Q：建连很慢（7–8 秒）或打印 `[proxy.Provider.readSystemEnvProxy]`？**  
   当前终端设置了 `http_proxy` / `https_proxy` 环境变量。通过 `dswpilot` 生成的 `~/.ssh/config` 已内置 `env -u ...` 自动绕过；若是此前手写的配置，可运行 `dswpilot ssh-config add <实例>` 刷新。
 - **Q：`proxyclient` 报 `Forbidden` 或 `Get access token failed`？**  
@@ -285,7 +289,7 @@ src/dswpilot/
 ## 本地开发
 
 ```bash
-PYTHONPATH=src pytest -v          # 运行全部 51 项离线单元测试（含真实 PTY 测试）
+PYTHONPATH=src pytest -v          # 运行全部 60 项离线单元测试（含真实 PTY 与 POSIX sh 幂等测试）
 ruff check src tests scripts      # 代码规范检查
 mypy src                          # 静态类型检查
 python3 scripts/build_pyz.py      # 构建单文件 dist/dswpilot.pyz
